@@ -177,18 +177,14 @@ impl Network {
     }
 
     fn verified(&self, channel: Id) -> io::Result<Verified> {
-        if channel == [0; 32]
-            || self.devices.is_empty()
-            || self.devices.len() > MAX_RECIPIENTS
-            || self.devices.len() != self.rosters.len()
-        {
+        if channel == [0; 32] || self.devices.len() > MAX_RECIPIENTS || self.rosters.is_empty() {
             return Err(invalid("invalid network membership size or channel"));
         }
         let (authority, designation) = authority(&self.authority, &self.designation)?;
         let mut chain = RosterChain::new(authority.account(), channel);
         let mut devices = Vec::new();
         let mut members = Vec::new();
-        for (device, roster) in self.devices.iter().zip(&self.rosters) {
+        for device in &self.devices {
             let records = device.records(&designation)?;
             let member = member(&records.1);
             let Err(index) =
@@ -197,16 +193,20 @@ impl Network {
                 return Err(invalid("duplicate device in network"));
             };
             members.insert(index, member);
-            if chain.apply(&decode(roster)?, &designation)? != Import::Applied
-                || !chain
-                    .latest()?
-                    .is_some_and(|r| !r.is_paused() && r.members() == members)
-            {
-                return Err(invalid(
-                    "network roster does not authorize the enrolled devices",
-                ));
-            }
             devices.push(records);
+        }
+        for roster in &self.rosters {
+            if chain.apply(&decode(roster)?, &designation)? != Import::Applied {
+                return Err(invalid("invalid network roster history"));
+            }
+        }
+        if !chain
+            .latest()?
+            .is_some_and(|r| !r.is_paused() && r.members() == members)
+        {
+            return Err(invalid(
+                "network roster does not authorize the enrolled devices",
+            ));
         }
         Ok(Verified {
             authority,

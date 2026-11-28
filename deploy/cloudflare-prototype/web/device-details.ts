@@ -16,7 +16,7 @@ type Mesh = {
 };
 type Detail = DeviceIdentity &
   Mesh & {
-    state: "pending" | "approved" | "denied";
+    state: "pending" | "approved" | "denied" | "revoked";
     network_name?: string;
     network_id: string;
     endpoint_id: string;
@@ -181,11 +181,15 @@ function render(view: Detail) {
   document.title = name + " · Howl";
   element("login").hidden = true;
   element("logout").hidden = false;
-  element("rename").hidden = false;
+  element("rename").hidden = view.state === "revoked";
+  element("revoke").hidden = view.state !== "approved";
   element("details").hidden = false;
-  element("state").textContent = { pending: "Pending", approved: "Approved", denied: "Denied" }[
-    view.state
-  ];
+  element("state").textContent = {
+    pending: "Pending",
+    approved: "Approved",
+    denied: "Denied",
+    revoked: "Revoked",
+  }[view.state];
   fillIdentity(element("details"), view);
   element("network-name-row").hidden = !view.network_name;
   element("network-name").textContent = view.network_name ?? "";
@@ -327,6 +331,26 @@ element("login")
   .addEventListener("click", () => sessionStorage.setItem(resumeKey, id));
 element("retry").addEventListener("click", () => run(load));
 element("rename").addEventListener("click", editName);
+element("revoke").addEventListener("click", () => {
+  if (
+    !device ||
+    device.state !== "approved" ||
+    !confirm("Revoke access for " + deviceName(device) + "?")
+  )
+    return;
+  const { fingerprint } = device;
+  run(async () => {
+    const response = await request(path + "/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fingerprint }),
+    });
+    if (!response) return;
+    if (!response.ok) throw new Error("Could not revoke this device. Try again.");
+    await load();
+    element("status").textContent = "Device access revoked.";
+  });
+});
 element("cancel").addEventListener("click", () => {
   endEdit();
   element("rename").focus();

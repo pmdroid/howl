@@ -324,6 +324,7 @@ test("Native publishing Worker", async (t) => {
   assert.equal(revoked, 2);
   const alice = device();
   const bob = device();
+  let bobLink;
   const stranger = device();
 
   await t.test(
@@ -333,7 +334,7 @@ test("Native publishing Worker", async (t) => {
       assert.match(await home.text(), /Pending requests/);
       assert.equal((await http("/assets/devices.js")).status, 200);
       const aliceLink = await link(alice, "Mac mini", ownerHeaders);
-      const bobLink = await link(bob, "Agentbox", ownerHeaders);
+      bobLink = await link(bob, "Agentbox", ownerHeaders);
       const strangerLink = await link(stranger, "Outside network", anotherHeaders);
       await status(
         post("/api/device-links/view", { secret: aliceLink.secret }, anotherHeaders),
@@ -621,5 +622,79 @@ test("Native publishing Worker", async (t) => {
       ),
       401,
     );
+  });
+
+  await t.test("owner revocation survives credential refresh and device reconnect", async () => {
+    const keeper = device();
+    await approve(keeper, await link(keeper, "Keeper", ownerHeaders), ownerHeaders);
+    const pending = await link(bob, "Existing link", ownerHeaders);
+    const route = "/api/devices/" + bob.id + "/revoke";
+    const input = { fingerprint: bob.fingerprint };
+    await status(post(route, input, anotherHeaders), 404);
+    await status(post(route, input, { ...ownerHeaders, Origin: "https://other.test" }), 403);
+    await status(post(route, { fingerprint: keeper.fingerprint }, ownerHeaders), 404);
+    const before = (await status(signed(keeper, "/v1/network", "network-read"), 200)).snapshot;
+    const access = { Authorization: "Bearer " + bob.credentials.access_token };
+    const refresh = { Authorization: "Bearer " + bob.credentials.refresh_token };
+    const { nonce } = await status(
+      post("/v1/auth/challenge", { operation: "session" }, access),
+      200,
+    );
+    await status(post("/api/mailbox/settings", { enabled: true }, ownerHeaders), 200);
+    const outbound = signedFrame(bob, keeper, alice.network);
+    const inbound = signedFrame(keeper, bob, alice.network);
+    await status(
+      signed(bob, "/v1/mailbox/deposit", "mailbox-deposit", {
+        recipient: keeper.id,
+        ciphertext: outbound.ciphertext,
+      }),
+      201,
+    );
+    await status(
+      signed(keeper, "/v1/mailbox/deposit", "mailbox-deposit", {
+        recipient: bob.id,
+        ciphertext: inbound.ciphertext,
+      }),
+      201,
+    );
+
+    assert.deepEqual(await status(post(route, input, ownerHeaders), 200), { state: "revoked" });
+    await status(post(route, input, ownerHeaders), 200);
+    const detail = await status(http("/api/devices/" + bob.id, { headers: ownerHeaders }), 200);
+    assert.equal(detail.state, "revoked");
+    assert.equal(detail.discovery, undefined);
+    assert.deepEqual(detail.connections, []);
+    await status(signed(bob, "/v1/auth/session", "session", undefined, { nonce }), 401);
+    await status(post("/v1/auth/challenge", { operation: "network-read" }, access), 401);
+    await status(post("/v1/auth/challenge", { operation: "refresh" }, refresh), 401);
+    await status(
+      signed(keeper, "/v1/discovery/hints/" + bob.id, "discovery-read", undefined, {
+        proofBody: bytes(bob.id),
+      }),
+      401,
+    );
+    bobLink.nonce = (
+      await status(http("/v1/device-links/" + bobLink.id + "/challenge"), 200)
+    ).nonce;
+    await poll(bob, bobLink, "denied");
+    await poll(bob, pending, "denied");
+    await poll(bob, await link(bob, "Reconnect", ownerHeaders), "denied");
+    await status(post("/api/devices/approve", { ...input, device: bob.id }, ownerHeaders), 409);
+    assert.equal(
+      await db.prepare("SELECT COUNT(*) AS count FROM control_mailbox_envelopes").first("count"),
+      0,
+    );
+
+    const after = (await status(signed(keeper, "/v1/network", "network-read"), 200)).snapshot;
+    assert.ok(!after.devices.some((device) => device.peer === bob.peer));
+    assert.deepEqual(after.rosters.slice(0, -1), before.rosters);
+    const roster = bytes(after.rosters.at(-1));
+    const epoch = Buffer.byteLength("howl/identity/v1/roster\0") + 128;
+    assert.equal(roster.readBigUInt64BE(epoch), BigInt(after.rosters.length));
+    const replacement = device();
+    await approve(replacement, await link(replacement, "Replacement", ownerHeaders), ownerHeaders);
+    const joined = (await status(signed(replacement, "/v1/network", "network-read"), 200)).snapshot;
+    assert.deepEqual(joined.rosters.slice(0, -1), after.rosters);
+    assert.ok(!joined.devices.some((device) => device.peer === bob.peer));
   });
 });

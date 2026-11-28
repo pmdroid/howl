@@ -38,7 +38,7 @@ type DeviceRow = {
   peer: string;
   name: string;
   fingerprint?: string;
-  state: "approved" | "denied" | "pending";
+  state: "approved" | "denied" | "pending" | "revoked";
   requested_at: number | null;
   approved_at: number | null;
 };
@@ -60,9 +60,12 @@ export async function accountDevices(env: Env, account: string) {
     .bind(account)
     .all<DeviceRow>();
   const { results: members } = await env.DB.prepare(`
-    SELECT device, peer, name, 'approved' AS state FROM control_members WHERE github_id = ? ORDER BY name, device
+    SELECT device, peer, name, 'approved' AS state FROM control_members WHERE github_id = ?
+    UNION ALL
+    SELECT device, peer, name, 'revoked' AS state FROM control_revocations WHERE github_id = ?
+    ORDER BY name, device
   `)
-    .bind(github)
+    .bind(github, github)
     .all<DeviceRow>();
   const entries = new Map(links.map((row) => [row.device, row]));
   for (const member of members) entries.set(member.device, member);
@@ -84,6 +87,7 @@ export async function accountDevices(env: Env, account: string) {
     account_managed: true,
     pending: devices.filter((row) => row.state === "pending"),
     approved: devices.filter((row) => row.state === "approved"),
+    revoked: devices.filter((row) => row.state === "revoked"),
     offline_mailbox: Boolean(enabled),
   });
 }
@@ -92,9 +96,13 @@ async function details(env: Env, account: string, device: string) {
   const github = await ownerGitHub(env, account);
   const [member, link, profile, hint, routeSet, status] = await Promise.all([
     env.DB.prepare(
-      "SELECT *, 'approved' AS state FROM control_members WHERE github_id = ? AND device = ?",
+      `SELECT device, peer, name, requested_at, approved_at, 'approved' AS state
+        FROM control_members WHERE github_id = ? AND device = ?
+      UNION ALL
+      SELECT device, peer, name, requested_at, approved_at, 'revoked' AS state
+        FROM control_revocations WHERE github_id = ? AND device = ?`,
     )
-      .bind(github, device)
+      .bind(github, device, github, device)
       .first<DeviceRow>(),
     env.DB.prepare(`
       SELECT device, name, peer, state, requested_at, approved_at FROM device_links
@@ -187,7 +195,7 @@ export async function deviceDetails(
       Array.from(name.trim()).length <= 80 &&
       !/\p{Cc}/u.test(name),
   );
-  requireValue(before.fingerprint === fingerprint, 404);
+  requireValue(before.state !== "revoked" && before.fingerprint === fingerprint, 404);
   const github = await ownerGitHub(env, account);
   await env.DB.batch([
     env.DB.prepare(

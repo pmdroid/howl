@@ -130,7 +130,8 @@ async function deposit(db: Env["DB"], caller: Session, parsed: Deposit) {
     db
       .prepare(`
       INSERT INTO control_mailbox_inboxes (github_id, recipient)
-      SELECT ?, ? WHERE ${permitted} ON CONFLICT (github_id, recipient) DO NOTHING
+      SELECT github_id, device FROM control_members WHERE github_id = ? AND device = ?
+        AND ${permitted} ON CONFLICT (github_id, recipient) DO NOTHING
     `)
       .bind(github, recipient, github),
     db
@@ -140,6 +141,7 @@ async function deposit(db: Env["DB"], caller: Session, parsed: Deposit) {
           sent_at, expires_at, digest, ciphertext)
       SELECT github_id, recipient, cursor + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       FROM control_mailbox_inboxes WHERE github_id = ? AND recipient = ? AND ${permitted}
+        AND EXISTS (SELECT 1 FROM control_members WHERE github_id = ? AND device = ?)
         AND ? > unixepoch()
         AND (SELECT COUNT(*) FROM control_mailbox_envelopes
           WHERE github_id = ? AND recipient = ? AND expires_at > unixepoch()) < 2048
@@ -163,6 +165,8 @@ async function deposit(db: Env["DB"], caller: Session, parsed: Deposit) {
         github,
         recipient,
         github,
+        github,
+        caller.device_id,
         expires,
         github,
         recipient,

@@ -3,7 +3,7 @@ import { authenticateOwner, webRoute } from "./web.ts";
 import { nativeAuthRoute, word } from "./native-auth.ts";
 import { nativeDiscoveryRoute } from "./native-discovery.ts";
 import { mailboxSetting, nativeMailboxRoute } from "./native-mailbox.ts";
-import { nativeNetworkRoute, ownerGitHub, peerIdentity } from "./native-network.ts";
+import { nativeNetworkRoute, ownerGitHub, peerIdentity, revokeDevice } from "./native-network.ts";
 import { accountDevices, deviceDetails } from "./account-ui.ts";
 
 async function begin(env: Env, request: Request) {
@@ -39,6 +39,8 @@ async function claim(env: Env, request: Request, account: string) {
   const github = await ownerGitHub(env, account);
   const link = await env.DB.prepare(`
     UPDATE device_links AS link SET native_account = ?, state = CASE
+      WHEN EXISTS (SELECT 1 FROM control_revocations WHERE github_id = ? AND device = link.device)
+        THEN 'denied'
       WHEN EXISTS (SELECT 1 FROM control_members WHERE github_id = ? AND device = link.device AND peer = link.peer)
         THEN 'approved'
       WHEN EXISTS (SELECT 1 FROM device_links AS denied
@@ -49,7 +51,7 @@ async function claim(env: Env, request: Request, account: string) {
       AND (native_account IS NULL OR native_account = ?)
     RETURNING device, name, fingerprint, state
   `)
-    .bind(account, github, account, await digest(secret), account)
+    .bind(account, github, github, account, await digest(secret), account)
     .first();
   requireValue(link, 404);
   const network = await env.DB.prepare("SELECT channel FROM control_networks WHERE github_id = ?")
@@ -108,6 +110,8 @@ export default {
         (await nativeMailboxRoute(route, request, env));
       if (native) return native;
       const owner = () => authenticateOwner(request, env);
+      const revoke = /^POST \/api\/devices\/([0-9a-f]{64})\/revoke$/.exec(route);
+      if (revoke) return await revokeDevice(env, await owner(), revoke[1], request);
       const details = /^(GET|POST) \/api\/devices\/([0-9a-f]{64})(\/name)?$/.exec(route);
       if (details && (request.method === "POST") === Boolean(details[3])) {
         return await deviceDetails(env, await owner(), details[2], Boolean(details[3]), request);
