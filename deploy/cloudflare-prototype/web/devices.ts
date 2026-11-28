@@ -12,6 +12,7 @@ type View = {
   account_managed: boolean;
   pending: DeviceIdentity[];
   approved: DeviceIdentity[];
+  revoked: DeviceIdentity[];
   offline_mailbox: boolean;
 };
 type LinkView = {
@@ -75,6 +76,7 @@ function signedOut() {
   element("network").querySelector("code")!.textContent = "";
   element("pending").replaceChildren();
   element("approved").replaceChildren();
+  element("revoked").replaceChildren();
   element("dashboard").hidden = true;
   element("logout").hidden = true;
   element("login").hidden = false;
@@ -128,6 +130,8 @@ function render(view: View) {
   element("members").hidden = view.approved.length === 0;
   element("members").querySelector("summary")!.textContent =
     "Approved devices (" + view.approved.length + ")";
+  element("revoked").replaceChildren(...view.revoked.map((device) => deviceRow(device)));
+  element("revoked-devices").hidden = view.revoked.length === 0;
 }
 
 async function request(path: string, options?: RequestInit) {

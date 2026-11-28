@@ -8,6 +8,7 @@ use std::{
 };
 
 use howl::{
+    enrollment::{Authority, AuthorityRecord, Designation, Roster, hosted},
     identity::{LocalIdentity, PeerTrust},
     node,
 };
@@ -47,6 +48,10 @@ fn start(state: &Path) -> (Node, String) {
 }
 
 fn start_with(state: &Path, flags: &[&str]) -> (Node, String) {
+    start_node(state, flags, Stdio::inherit())
+}
+
+fn start_node(state: &Path, flags: &[&str], stderr: Stdio) -> (Node, String) {
     let mut child = Node(
         Command::new(env!("CARGO_BIN_EXE_howl"))
             .args(["mesh", "run"])
@@ -54,6 +59,7 @@ fn start_with(state: &Path, flags: &[&str]) -> (Node, String) {
             .arg(state)
             .arg("127.0.0.1:0")
             .stdout(Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .unwrap(),
     );
@@ -77,6 +83,124 @@ fn start_with(state: &Path, flags: &[&str]) -> (Node, String) {
         }
     }
     panic!("node did not start");
+}
+
+#[tokio::test]
+async fn revoked_hosted_device_cannot_send_after_reconnecting() {
+    use ed25519_dalek::SigningKey;
+
+    let temp = tempfile::tempdir().unwrap();
+    let alice = temp.path().join("alice");
+    let bob = temp.path().join("bob");
+    let carol = temp.path().join("carol");
+    let root = SigningKey::from_bytes(&[31; 32]);
+    let recovery = SigningKey::from_bytes(&[32; 32]);
+    let signer = SigningKey::from_bytes(&[33; 32]);
+    let network = hosted::Network::account_owned(&root, &recovery, &signer).unwrap();
+    let channel = [42; 32];
+    let mut enrolled = network;
+    for device in [&alice, &bob] {
+        let candidate =
+            hosted::candidate(device, &enrolled.authority, &enrolled.designation).unwrap();
+        enrolled = enrolled.admit(channel, &signer, &candidate).unwrap();
+    }
+    for device in [&alice, &bob] {
+        hosted::apply(device, channel, &enrolled).unwrap();
+    }
+    let (mut bob_node, address) = start_node(&bob, &[], Stdio::piped());
+    let (mut alice_node, _) = start(&alice);
+    let recipient = *LocalIdentity::load_or_create(&bob)
+        .unwrap()
+        .certificate()
+        .device_id();
+    let channel_hex = hex::encode(channel);
+    node::send(&alice, channel, recipient, &address, "before revocation")
+        .await
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    let inbox = loop {
+        let inbox = successful(cli(&["read"], &bob, &[&channel_hex]));
+        if inbox.contains("before revocation") {
+            break inbox;
+        }
+        assert!(Instant::now() < until, "initial delivery timed out");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    let genesis = AuthorityRecord::genesis(&root, &recovery);
+    let account = genesis.digest();
+    let authority = Authority::import([genesis], account, account).unwrap();
+    let designation = Designation::verify(
+        &hex::decode(&enrolled.designation).unwrap(),
+        authority.head().unwrap(),
+    )
+    .unwrap();
+    let previous = Roster::verify(
+        &hex::decode(enrolled.rosters.last().unwrap()).unwrap(),
+        &designation,
+    )
+    .unwrap();
+    let retained: Vec<_> = previous
+        .members()
+        .iter()
+        .copied()
+        .filter(|member| member.address.device == recipient)
+        .collect();
+    let signed = Roster::issue(
+        &designation,
+        &signer,
+        channel,
+        Some(&previous),
+        false,
+        &retained,
+    )
+    .unwrap();
+    let mut revoked = enrolled.clone();
+    revoked.devices.remove(0);
+    revoked.rosters.push(hex::encode(signed.as_bytes()));
+    hosted::apply(&bob, channel, &revoked).unwrap();
+    assert!(hosted::apply(&bob, channel, &enrolled).is_err());
+    assert!(hosted::apply(&alice, channel, &revoked).is_err());
+
+    successful(cli(&["mesh", "stop"], &alice, &[]));
+    assert!(alice_node.0.wait().unwrap().success());
+    let (_reconnected, _) = start(&alice);
+    let (sent, events) = mpsc::channel();
+    let errors = bob_node.0.stderr.take().unwrap();
+    thread::spawn(move || {
+        for line in BufReader::new(errors).lines().map_while(Result::ok) {
+            if sent.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    node::send(&alice, channel, recipient, &address, "after revocation")
+        .await
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        let event = events
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if event.contains("sender lacks the required signed channel permission") {
+            break;
+        }
+    }
+    assert_eq!(successful(cli(&["read"], &bob, &[&channel_hex])), inbox);
+
+    let join = hosted::candidate(&carol, &revoked.authority, &revoked.designation).unwrap();
+    let after = revoked.admit(channel, &signer, &join).unwrap();
+    hosted::apply(&bob, channel, &after).unwrap();
+    hosted::apply(&carol, channel, &after).unwrap();
+    let (_carol, _) = start(&carol);
+    node::send(&carol, channel, recipient, &address, "after new enrollment")
+        .await
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    while !successful(cli(&["read"], &bob, &[&channel_hex])).contains("after new enrollment") {
+        assert!(Instant::now() < until, "new member delivery timed out");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn pair(alice: &Path, bob: &Path) -> (String, String, [u8; 32]) {

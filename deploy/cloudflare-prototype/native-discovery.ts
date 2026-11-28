@@ -150,8 +150,9 @@ async function lookup(env: Env, request: Request, target: string, version: numbe
   await requireMember(env, caller);
   const row = await env.DB.prepare(`
     SELECT payload FROM ${routeTable(version)} WHERE github_id = ? AND device = ? AND expires_at > ?
+      AND EXISTS (SELECT 1 FROM control_members WHERE github_id = ? AND device = ?)
   `)
-    .bind(caller.github_id, target, Date.now())
+    .bind(caller.github_id, target, Date.now(), caller.github_id, caller.device_id)
     .first<{ payload: number[] }>();
   requireValue(row, 401);
   return new Response(new Uint8Array(row.payload), {
@@ -194,13 +195,15 @@ async function status(env: Env, request: Request, legacy: boolean) {
     relay_rtt_us,
     relay,
   }));
-  await env.DB.prepare(`
-    INSERT INTO control_mesh_status (github_id, device, seen_at, paths, home_relay) VALUES (?, ?, unixepoch(), ?, ?)
+  const stored = await env.DB.prepare(`
+    INSERT INTO control_mesh_status (github_id, device, seen_at, paths, home_relay)
+    SELECT github_id, device, unixepoch(), ?, ? FROM control_members WHERE github_id = ? AND device = ?
     ON CONFLICT (github_id, device) DO UPDATE SET
       seen_at = excluded.seen_at, paths = excluded.paths, home_relay = excluded.home_relay
   `)
-    .bind(caller.github_id, caller.device_id, JSON.stringify(report), homeRelay ?? null)
+    .bind(JSON.stringify(report), homeRelay ?? null, caller.github_id, caller.device_id)
     .run();
+  requireValue(stored.meta.changes === 1, 401);
   return reply(null, 204);
 }
 

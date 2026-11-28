@@ -232,6 +232,16 @@ async function admit(env: Env, target: Network, candidate: Candidate) {
   const key = await signingKey(await unseal(env, signerContext(github, channel), target.signer));
   const certificate = encodeHex(joinBytes(body, await sign(key, body), decodeHex(candidate.proof)));
   const devices = [...snapshot.devices, { peer: candidate.peer, certificate }];
+  const next = await appendRoster(target, devices, key);
+  const count = devices.length;
+  const last = next.rosters.at(-1)!;
+  const reserved = count * (last.length - 97 * (count + 1) + 3);
+  requireValue(JSON.stringify(next).length + reserved <= 1_000_000, 409);
+  return next;
+}
+
+async function appendRoster(target: Network, devices: Snapshot["devices"], key: CryptoKey) {
+  const { channel, snapshot } = target;
   const roster = await rosterBody(snapshot, devices, channel);
   const signed = encodeHex(joinBytes(roster, await sign(key, roster)));
   return { ...snapshot, devices, rosters: [...snapshot.rosters, signed] };
@@ -264,11 +274,91 @@ async function rosterBody(snapshot: Snapshot, devices: Snapshot["devices"], chan
     decodeHex(await digest(designation)),
     decodeHex(channel),
     previous,
-    bigEndian(devices.length, 8),
+    bigEndian(snapshot.rosters.length + 1, 8),
     new Uint8Array([0]),
     bigEndian(devices.length, 2),
     ...members,
   );
+}
+
+export async function revokeDevice(env: Env, account: string, device: string, request: Request) {
+  const {
+    parsed: { fingerprint },
+  } = await jsonBody<{ fingerprint: string }>(request);
+  requireValue(typeof fingerprint === "string" && word.test(fingerprint));
+  const github = await ownerGitHub(env, account);
+  const { DB: db } = env;
+  const revoked = await db
+    .prepare("SELECT peer FROM control_revocations WHERE github_id = ? AND device = ?")
+    .bind(github, device)
+    .first<string>("peer");
+  if (revoked) {
+    requireValue((await digest(decodeHex(revoked.slice(0, 258)))) === fingerprint, 404);
+    return reply({ state: "revoked" });
+  }
+  const target = await network(env, github);
+  const peer = target?.snapshot.devices.find((item) => item.peer.slice(2, 66) === device)?.peer;
+  requireValue(
+    target && peer && (await digest(decodeHex(peer.slice(0, 258)))) === fingerprint,
+    404,
+  );
+  const context = signerContext(github, target.channel);
+  const key = await signingKey(await unseal(env, context, target.signer));
+  const snapshot = JSON.stringify(
+    await appendRoster(
+      target,
+      target.snapshot.devices.filter((item) => item.peer !== peer),
+      key,
+    ),
+  );
+  const tombstone = "EXISTS (SELECT 1 FROM control_revocations WHERE github_id = ? AND device = ?)";
+  const [changed] = await db.batch([
+    db
+      .prepare(`
+      UPDATE control_networks SET snapshot = ?, revision = revision + 1
+      WHERE github_id = ? AND revision = ?
+    `)
+      .bind(snapshot, github, target.revision),
+    db
+      .prepare(`
+      INSERT INTO control_revocations (github_id, device, peer, name, requested_at, approved_at, revoked_at)
+      SELECT github_id, device, peer, name, requested_at, approved_at, unixepoch()
+      FROM control_members WHERE github_id = ? AND device = ? AND EXISTS (
+        SELECT 1 FROM control_networks WHERE github_id = ? AND snapshot = ?
+      )
+    `)
+      .bind(github, device, github, snapshot),
+    db
+      .prepare(`
+      UPDATE device_links SET state = 'denied', native_credentials = NULL
+      WHERE native_account = ? AND device = ? AND ${tombstone}
+    `)
+      .bind(account, device, github, device),
+    db
+      .prepare(`
+      DELETE FROM control_sessions WHERE github_id = ? AND device_id = ? AND ${tombstone}
+    `)
+      .bind(github, device, github, device),
+    db
+      .prepare(`
+      DELETE FROM control_mailbox_envelopes WHERE github_id = ?
+      AND (recipient = ? OR sender_device = ?) AND ${tombstone}
+    `)
+      .bind(github, device, device, github, device),
+    db
+      .prepare(`
+      DELETE FROM control_mailbox_inboxes WHERE github_id = ? AND recipient = ? AND ${tombstone}
+    `)
+      .bind(github, device, github, device),
+    ...["control_route_hints", "control_route_sets", "control_mesh_status", "control_members"].map(
+      (table) =>
+        db
+          .prepare(`DELETE FROM ${table} WHERE github_id = ? AND device = ? AND ${tombstone}`)
+          .bind(github, device, github, device),
+    ),
+  ]);
+  requireValue(changed.meta.changes === 1, 409);
+  return reply({ state: "revoked" });
 }
 
 async function readNetwork(request: Request, env: Env) {
@@ -369,8 +459,9 @@ async function pollNative(env: Env, request: Request, id: string) {
       UPDATE device_links SET native_credentials = ? WHERE id = ? AND native_nonce = ?
         AND native_credentials IS NULL AND state = 'approved' AND expires_at > unixepoch()
         AND EXISTS (SELECT 1 FROM control_networks WHERE github_id = ? AND revision = ?)
+        AND NOT EXISTS (SELECT 1 FROM control_revocations WHERE github_id = ? AND device = device_links.device)
     `)
-      .bind(sealed, id, nextNonce, github, target.revision),
+      .bind(sealed, id, nextNonce, github, target.revision, github),
     db
       .prepare(`
       UPDATE control_networks SET snapshot = ?, revision = revision + ? WHERE github_id = ?
