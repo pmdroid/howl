@@ -14,6 +14,7 @@ type View = {
   approved: DeviceIdentity[];
   revoked: DeviceIdentity[];
   offline_mailbox: boolean;
+  key_recovery: boolean;
 };
 type LinkView = {
   device: string;
@@ -77,6 +78,11 @@ function signedOut() {
   element("pending").replaceChildren();
   element("approved").replaceChildren();
   element("revoked").replaceChildren();
+  for (const field of ["generated-recovery", "saved-recovery"]) {
+    element<HTMLInputElement>(field).value = "";
+  }
+  element("backup-recovery").hidden = true;
+  element("recovery-status").textContent = "";
   element("dashboard").hidden = true;
   element("logout").hidden = true;
   element("login").hidden = false;
@@ -132,6 +138,13 @@ function render(view: View) {
     "Approved devices (" + view.approved.length + ")";
   element("revoked").replaceChildren(...view.revoked.map((device) => deviceRow(device)));
   element("revoked-devices").hidden = view.revoked.length === 0;
+  element("key-recovery").hidden = !view.network;
+  element("restore-recovery").hidden = !view.key_recovery;
+  element("generate-recovery").hidden = view.key_recovery || !element("backup-recovery").hidden;
+  if (view.key_recovery) {
+    element("backup-recovery").hidden = true;
+    element<HTMLInputElement>("generated-recovery").value = "";
+  }
 }
 
 async function request(path: string, options?: RequestInit) {
@@ -261,6 +274,43 @@ async function run(operation: () => Promise<void>) {
   }
 }
 
+async function recovery(action: "backup" | "restore", field: HTMLInputElement) {
+  const response = await request("/api/network/recovery/" + action, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ recovery_key: field.value }),
+  });
+  if (response.status === 401) return;
+  if (!response.ok) {
+    element("recovery-status").textContent =
+      response.status === 403
+        ? "The recovery key did not unlock this network’s backup."
+        : "Could not update signing key recovery. Try again.";
+    return;
+  }
+  field.value = "";
+  await refresh();
+  element("recovery-status").textContent =
+    action === "backup" ? "Encrypted backup saved." : "Network signing key restored.";
+}
+
+element("generate-recovery").addEventListener("click", () => {
+  const field = element<HTMLInputElement>("generated-recovery");
+  field.value = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  element("backup-recovery").hidden = false;
+  element("generate-recovery").hidden = true;
+  field.select();
+});
+element("backup-recovery").addEventListener("submit", (event) => {
+  event.preventDefault();
+  run(() => recovery("backup", element<HTMLInputElement>("generated-recovery")));
+});
+element("restore-recovery").addEventListener("submit", (event) => {
+  event.preventDefault();
+  run(() => recovery("restore", element<HTMLInputElement>("saved-recovery")));
+});
 element("mailbox-enabled").addEventListener("change", () =>
   run(async () => {
     const enabled = element<HTMLInputElement>("mailbox-enabled").checked;

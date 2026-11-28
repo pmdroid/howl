@@ -50,9 +50,11 @@ function timestamp(seconds: number | null | undefined) {
 
 export async function accountDevices(env: Env, account: string) {
   const github = await ownerGitHub(env, account);
-  const network = await env.DB.prepare("SELECT channel FROM control_networks WHERE github_id = ?")
+  const network = await env.DB.prepare(
+    "SELECT channel, recovery IS NOT NULL AS has_recovery FROM control_networks WHERE github_id = ?",
+  )
     .bind(github)
-    .first<string>("channel");
+    .first<{ channel: string; has_recovery: number }>();
   const { results: links } = await env.DB.prepare(`
     SELECT device, name, fingerprint, state FROM device_links
     WHERE native_account = ? AND (state = 'denied' OR expires_at > unixepoch())
@@ -83,7 +85,8 @@ export async function accountDevices(env: Env, account: string) {
     .bind(github)
     .first<number>("offline_mailbox");
   return reply({
-    network,
+    network: network?.channel ?? null,
+    key_recovery: Boolean(network?.has_recovery),
     account_managed: true,
     pending: devices.filter((row) => row.state === "pending"),
     approved: devices.filter((row) => row.state === "approved"),

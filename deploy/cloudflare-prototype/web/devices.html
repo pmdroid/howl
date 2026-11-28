@@ -47,6 +47,22 @@
         <summary>Revoked devices</summary>
         <ul id="revoked"></ul>
       </details>
+      <details id="key-recovery" hidden>
+        <summary>Signing key recovery</summary>
+        <button id="generate-recovery" hidden>Set up recovery</button>
+        <form id="backup-recovery" hidden>
+          <label for="generated-recovery">Recovery key</label>
+          <input id="generated-recovery" type="text" readonly autocomplete="off" spellcheck="false">
+          <p>Save this key in your password manager before creating the backup. You’ll need it to restore the network’s signing key.</p>
+          <button type="submit">Create encrypted backup</button>
+        </form>
+        <form id="restore-recovery" hidden>
+          <label for="saved-recovery">Saved recovery key</label>
+          <input id="saved-recovery" type="password" required autocomplete="off" pattern="[0-9a-f]{64}">
+          <button type="submit">Restore signing key</button>
+        </form>
+        <p id="recovery-status" role="status"></p>
+      </details>
     </div>
     <a id="leave-link" href="/devices" hidden>Cancel and return to devices</a>
     <template id="device">
