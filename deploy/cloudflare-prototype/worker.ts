@@ -3,7 +3,13 @@ import { authenticateOwner, webRoute } from "./web.ts";
 import { nativeAuthRoute, word } from "./native-auth.ts";
 import { nativeDiscoveryRoute } from "./native-discovery.ts";
 import { mailboxSetting, nativeMailboxRoute } from "./native-mailbox.ts";
-import { nativeNetworkRoute, ownerGitHub, peerIdentity, revokeDevice } from "./native-network.ts";
+import {
+  nativeNetworkRoute,
+  ownerGitHub,
+  peerIdentity,
+  recoverSigner,
+  revokeDevice,
+} from "./native-network.ts";
 import { accountDevices, deviceDetails } from "./account-ui.ts";
 
 async function begin(env: Env, request: Request) {
@@ -131,6 +137,10 @@ export default {
           return await decide(env, request, await owner(), "deny");
         case "POST /api/device-links/decide":
           return await decide(env, request, await owner());
+        case "POST /api/network/recovery/backup":
+          return await recoverSigner(env, await owner(), request, "backup");
+        case "POST /api/network/recovery/restore":
+          return await recoverSigner(env, await owner(), request, "restore");
         case "GET /api/mailbox/settings":
         case "POST /api/mailbox/settings":
           return await mailboxSetting(env, request, await ownerGitHub(env, await owner()));

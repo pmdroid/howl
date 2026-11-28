@@ -9,5 +9,6 @@ declare global {
     GITHUB_OWNER_ID?: string;
     CONTROL_AUDIENCE: string;
     CONTROL_STATE_KEY: string;
+    CONTROL_STATE_PREVIOUS_KEY?: string;
   }
 }

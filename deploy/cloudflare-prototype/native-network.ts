@@ -8,6 +8,7 @@ import {
   proofBytes,
   word,
 } from "./native-auth.ts";
+import { seal, sealWithKey, unseal, unsealWithKey } from "./state-keys.ts";
 
 type Candidate = { peer: string; proof: string };
 type Snapshot = {
@@ -22,6 +23,7 @@ type Network = {
   founder: string;
   snapshot: Snapshot;
   signer: string;
+  recovery: string | null;
   revision: number;
 };
 type Link = {
@@ -72,50 +74,27 @@ export async function peerIdentity(peer: string) {
   return { key, device, endpoint, encryption, fingerprint: await digest(body) };
 }
 
-async function stateKey(env: Env) {
-  requireValue(word.test(env.CONTROL_STATE_KEY ?? "") && !/^0+$/.test(env.CONTROL_STATE_KEY), 503);
-  return crypto.subtle.importKey("raw", decodeHex(env.CONTROL_STATE_KEY), "AES-GCM", false, [
-    "encrypt",
-    "decrypt",
-  ]);
-}
-
-export async function seal(env: Env, context: string, bytes: Uint8Array<ArrayBuffer>) {
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const cipher = await crypto.subtle.encrypt(
-    {
-      name: "AES-GCM",
-      iv: nonce,
-      additionalData: encoder.encode(context),
-    },
-    await stateKey(env),
-    bytes,
-  );
-  return encodeHex(joinBytes(nonce, new Uint8Array(cipher)));
-}
-
-async function unseal(env: Env, context: string, text: string) {
-  const bytes = decodeHex(text);
-  return new Uint8Array(
-    await crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv: bytes.slice(0, 12),
-        additionalData: encoder.encode(context),
-      },
-      await stateKey(env),
-      bytes.slice(12),
-    ),
-  );
-}
-
-export function signerContext(github: number, channel: string) {
+function signerContext(github: number, channel: string) {
   return "howl/d1/signer/v1:" + github + ":" + channel;
 }
 
 async function signingKey(seed: Uint8Array) {
   const pkcs8 = joinBytes(decodeHex("302e020100300506032b657004220420"), seed);
   return crypto.subtle.importKey("pkcs8", pkcs8, "Ed25519", false, ["sign"]);
+}
+
+async function openSigner(env: Env, target: Network) {
+  const context = signerContext(target.github_id, target.channel);
+  const opened = await unseal(env, context, target.signer);
+  if (!opened.current) {
+    const sealed = await seal(env, context, opened.bytes);
+    await env.DB.prepare(
+      "UPDATE control_networks SET signer = ? WHERE github_id = ? AND signer = ?",
+    )
+      .bind(sealed, target.github_id, target.signer)
+      .run();
+  }
+  return opened.bytes;
 }
 
 async function keyPair() {
@@ -208,6 +187,62 @@ function designationBody(snapshot: Snapshot) {
   return record.slice(0, -128);
 }
 
+export async function recoverSigner(
+  env: Env,
+  account: string,
+  request: Request,
+  operation: "backup" | "restore",
+) {
+  const {
+    parsed: { recovery_key: recoveryKey },
+  } = await jsonBody<{ recovery_key: string }>(request);
+  requireValue(
+    typeof recoveryKey === "string" && word.test(recoveryKey) && !/^0+$/.test(recoveryKey),
+  );
+  const github = await ownerGitHub(env, account);
+  const target = await network(env, github);
+  requireValue(target?.snapshot, 404);
+  const context = "howl/d1/signer-recovery/v1:" + github + ":" + target.channel;
+  const { DB: db } = env;
+  if (operation === "backup" && !target.recovery) {
+    const seed = await openSigner(env, target);
+    const sealed = await sealWithKey(recoveryKey, context, seed);
+    const saved = await db
+      .prepare("UPDATE control_networks SET recovery = ? WHERE github_id = ? AND recovery IS NULL")
+      .bind(sealed, github)
+      .run();
+    requireValue(saved.meta.changes === 1, 409);
+    return reply({ configured: true }, 201);
+  }
+
+  requireValue(target.recovery, 409);
+  const seed = await unsealWithKey(recoveryKey, context, target.recovery);
+  const designation = designationBody(target.snapshot);
+  const offset = designateDomain.length + 72;
+  const publicKey = encodeHex(designation.slice(offset, offset + 32));
+  const probe = encoder.encode("howl/d1/check-recovered-signer/v1");
+  requireValue(
+    seed.length === 32 &&
+      (await checkSignature(
+        publicKey,
+        probe,
+        encodeHex(await sign(await signingKey(seed), probe)),
+      )),
+    409,
+  );
+  if (operation === "backup") return reply({ configured: true });
+  const sealed = await seal(env, signerContext(github, target.channel), seed);
+  const changed = await db
+    .prepare(`
+    UPDATE control_networks SET signer = ?, revision = revision + 1
+    WHERE github_id = ? AND revision = ? AND recovery = ?
+  `)
+    .bind(sealed, github, target.revision, target.recovery)
+    .run();
+  requireValue(changed.meta.changes === 1, 409);
+  return reply({ configured: true });
+}
+
 async function candidateBody(snapshot: Snapshot, candidate: Candidate, peer: string) {
   requireValue(candidate?.peer === peer && /^[0-9a-f]{128}$/.test(candidate?.proof ?? ""), 401);
   const designation = designationBody(snapshot);
@@ -226,10 +261,10 @@ async function candidateBody(snapshot: Snapshot, candidate: Candidate, peer: str
 }
 
 async function admit(env: Env, target: Network, candidate: Candidate) {
-  const { github_id: github, channel, snapshot } = target;
+  const { snapshot } = target;
   requireValue(snapshot && target.signer && snapshot.devices.length < 64, 409);
   const body = await candidateBody(snapshot, candidate, candidate.peer);
-  const key = await signingKey(await unseal(env, signerContext(github, channel), target.signer));
+  const key = await signingKey(await openSigner(env, target));
   const certificate = encodeHex(joinBytes(body, await sign(key, body), decodeHex(candidate.proof)));
   const devices = [...snapshot.devices, { peer: candidate.peer, certificate }];
   const next = await appendRoster(target, devices, key);
@@ -302,8 +337,7 @@ export async function revokeDevice(env: Env, account: string, device: string, re
     target && peer && (await digest(decodeHex(peer.slice(0, 258)))) === fingerprint,
     404,
   );
-  const context = signerContext(github, target.channel);
-  const key = await signingKey(await unseal(env, context, target.signer));
+  const key = await signingKey(await openSigner(env, target));
   const snapshot = JSON.stringify(
     await appendRoster(
       target,
@@ -435,7 +469,7 @@ async function pollNative(env: Env, request: Request, id: string) {
     return reply({
       state: "approved",
       credentials: JSON.parse(
-        new TextDecoder().decode(await unseal(env, linkContext, link.native_credentials)),
+        new TextDecoder().decode((await unseal(env, linkContext, link.native_credentials)).bytes),
       ),
     });
   }

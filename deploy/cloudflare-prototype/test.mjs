@@ -151,7 +151,7 @@ test("Native publishing Worker", async (t) => {
   let githubId = 42;
   let challenge;
   let revoked = 0;
-  const runtime = new Miniflare({
+  const options = {
     modules: true,
     scriptPath: fileURLToPath(new URL("./.build/worker.mjs", import.meta.url)),
     compatibilityDate: "2026-07-30",
@@ -183,7 +183,8 @@ test("Native publishing Worker", async (t) => {
           throw Error("Unexpected upstream " + request.url);
       }
     },
-  });
+  };
+  const runtime = new Miniflare(options);
   t.after(() => runtime.dispose());
 
   const db = await runtime.getD1Database("DB");
@@ -697,4 +698,84 @@ test("Native publishing Worker", async (t) => {
     assert.deepEqual(joined.rosters.slice(0, -1), after.rosters);
     assert.ok(!joined.devices.some((device) => device.peer === bob.peer));
   });
+
+  await t.test(
+    "an owner can restore the designated signer after the Worker loses its state key",
+    async () => {
+      const headers = await owner(44);
+      const established = device();
+      await approve(established, await link(established, "Established", headers), headers);
+      const before = await status(signed(established, "/v1/network", "network-read"), 200);
+      const stored = async () =>
+        (await runtime.getD1Database("DB"))
+          .prepare("SELECT signer, recovery, snapshot FROM control_networks WHERE github_id = 44")
+          .first();
+      const original = await stored();
+      await db
+        .prepare("UPDATE control_networks SET signer = ? WHERE github_id = 44")
+        .bind(original.signer.split(".").at(-1))
+        .run();
+
+      const rotated = randomId();
+      await runtime.setOptions({
+        ...options,
+        bindings: {
+          ...options.bindings,
+          CONTROL_STATE_KEY: rotated,
+          CONTROL_STATE_PREVIOUS_KEY: options.bindings.CONTROL_STATE_KEY,
+        },
+      });
+      const backup = "/api/network/recovery/backup";
+      const restore = "/api/network/recovery/restore";
+      const key = { recovery_key: randomId() };
+      await status(post(backup, key, { Origin: origin }), 401);
+      await status(post(backup, key, { ...headers, Origin: "https://other.test" }), 403);
+      await status(post(restore, key, headers), 409);
+      assert.deepEqual(await status(post(backup, key, headers), 201), { configured: true });
+      await status(post(backup, key, headers), 200);
+      await status(post(backup, { recovery_key: randomId() }, headers), 403);
+      const saved = await stored();
+      assert.match(saved.signer, /^v1\.[0-9a-f]{64}\.[0-9a-f]+$/);
+      assert.notEqual(saved.signer.split(".")[1], original.signer.split(".")[1]);
+      assert.match(saved.recovery, /^[0-9a-f]{120}$/);
+      assert.equal(saved.snapshot, original.snapshot);
+      assert.ok(!JSON.stringify(saved).includes(key.recovery_key));
+      assert.equal((await status(http("/api/devices", { headers }), 200)).key_recovery, true);
+      assert.equal(
+        (await status(http("/api/devices", { headers: anotherHeaders }), 200)).key_recovery,
+        false,
+      );
+
+      await runtime.setOptions({
+        ...options,
+        bindings: { ...options.bindings, CONTROL_STATE_KEY: randomId() },
+      });
+      const revoke = "/api/devices/" + established.id + "/revoke";
+      const fingerprint = { fingerprint: established.fingerprint };
+      await status(post(revoke, fingerprint, headers), 503);
+      await status(post(restore, key, anotherHeaders), 409);
+      await status(post(restore, { recovery_key: randomId() }, headers), 403);
+      assert.deepEqual(await stored(), saved);
+      assert.deepEqual(await status(post(restore, key, headers), 200), { configured: true });
+      const recovered = await stored();
+      assert.equal(recovered.recovery, saved.recovery);
+      assert.equal(recovered.snapshot, saved.snapshot);
+      assert.notEqual(recovered.signer.split(".")[1], saved.signer.split(".")[1]);
+      const after = await status(signed(established, "/v1/network", "network-read"), 200);
+      assert.deepEqual(after, before);
+
+      const joined = device();
+      await approve(joined, await link(joined, "After recovery", headers), headers);
+      await status(post(revoke, fingerprint, headers), 200);
+      const current = await status(signed(joined, "/v1/network", "network-read"), 200);
+      assert.equal(current.founder, before.founder);
+      assert.equal(current.network, before.network);
+      assert.equal(current.snapshot.designation, before.snapshot.designation);
+      assert.deepEqual(current.snapshot.rosters.slice(0, 1), before.snapshot.rosters);
+      assert.deepEqual(
+        current.snapshot.devices.map(({ peer }) => peer),
+        [joined.peer],
+      );
+    },
+  );
 });
