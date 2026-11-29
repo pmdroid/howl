@@ -20,9 +20,9 @@ use howl_envelope::{AgentRole, Id};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Position, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap},
 };
 use serde::Deserialize;
 use tokio::{
@@ -34,7 +34,7 @@ use tokio::{
 
 use crate::{
     delivery::DeliveryStatus,
-    interaction::{ChannelSummary, Event, EventPage, LocalDevice, LocalInteraction, Wake},
+    interaction::{ChannelSummary, Event, EventPage, LocalDevice, LocalInteraction, Message, Wake},
     node, peer_names,
     project::{self, Project},
 };
@@ -44,6 +44,14 @@ const MAX_VIEWS: usize = 32;
 const REFRESH: Duration = Duration::from_millis(350);
 const CATALOG_REFRESH: Duration = Duration::from_secs(2);
 const WAKE_LIFETIME: u16 = 120;
+const BACKGROUND: Color = Color::Rgb(18, 20, 29);
+const SURFACE: Color = Color::Rgb(24, 27, 39);
+const INK: Color = Color::Rgb(236, 239, 249);
+const MUTED: Color = Color::Rgb(163, 174, 197);
+const BORDER: Color = Color::Rgb(68, 76, 101);
+const SELECTED: Color = Color::Rgb(47, 53, 76);
+const ACCENT: Color = Color::Rgb(193, 178, 255);
+const READY: Color = Color::Rgb(153, 222, 181);
 
 type Conversation = (Id, Option<Id>);
 type Delivery = (Id, Id);
@@ -252,6 +260,27 @@ impl App {
         let id = hex::encode(peer);
         self.named_peer(&id)
             .unwrap_or_else(|| short(&id).to_owned())
+    }
+
+    fn chat_sender(&self, message: &Message) -> String {
+        if message.integration.is_some() {
+            return "Integration".into();
+        }
+        if self
+            .device
+            .as_ref()
+            .is_some_and(|device| id(&message.sender).is_ok_and(|sender| sender == device.id))
+        {
+            return "You".into();
+        }
+        self.named_peer(&message.sender).unwrap_or_else(|| {
+            if message.role == Some("agent") {
+                "Agent"
+            } else {
+                "Peer"
+            }
+            .into()
+        })
     }
 
     fn destination_label(&self, (channel, peer): Conversation) -> String {
@@ -1306,6 +1335,10 @@ fn mouse(app: &mut App, hits: &HitMap, event: MouseEvent) -> InputOutcome {
 
 fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
     let mut hits = HitMap::default();
+    frame.render_widget(
+        Block::default().style(Style::new().bg(BACKGROUND).fg(INK)),
+        frame.area(),
+    );
     let status = status_text(app);
     let suggestions = app.suggestions();
     let show_suggestions = app.focus == Focus::Compose && !suggestions.is_empty();
@@ -1328,15 +1361,14 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
         .and_then(|channel| app.projects.get(&channel))
         .map_or_else(String::new, |project| {
             format!(
-                " · Repo {} @ {}",
+                " · Repo {}",
                 visible(
                     &project
                         .root
                         .file_name()
                         .unwrap_or(project.root.as_os_str())
                         .to_string_lossy()
-                ),
-                short(&project.commit)
+                )
             )
         });
     let device = app
@@ -1344,8 +1376,17 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
         .as_ref()
         .and_then(|device| app.named_peer(&hex::encode(device.id)))
         .map_or_else(String::new, |name| format!(" · {name}"));
+    let headline = Line::from(vec![
+        Span::styled("Howl", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{device} · "), Style::new().fg(MUTED)),
+        Span::styled(
+            mesh,
+            Style::new().fg(if app.mesh_available { READY } else { MUTED }),
+        ),
+        Span::styled(repository, Style::new().fg(MUTED)),
+    ]);
     frame.render_widget(
-        Paragraph::new(format!("Howl{device} · {mesh}{repository}")),
+        Paragraph::new(headline).style(Style::new().bg(SURFACE)),
         header,
     );
 
@@ -1361,10 +1402,16 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
         draw_navigation(frame, app, &mut hits, navigation);
         draw_messages(frame, app, &mut hits, messages);
     }
-    frame.render_widget(Paragraph::new(status), status_area);
+    frame.render_widget(
+        Paragraph::new(status).style(Style::new().fg(MUTED)),
+        status_area,
+    );
     if show_suggestions {
         let mut row = recipient_row;
-        frame.render_widget(Paragraph::new("Tab to choose  "), row);
+        frame.render_widget(
+            Paragraph::new("Tab to choose  ").style(Style::new().fg(MUTED)),
+            row,
+        );
         let label_width = 15.min(row.width);
         row.x = row.x.saturating_add(label_width);
         row.width -= label_width;
@@ -1438,7 +1485,9 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
     };
     hits.0.push((compose, Hit::Pane(Focus::Compose)));
     frame.render_widget(
-        Paragraph::new(composer).block(panel(&title, app.focus == Focus::Compose)),
+        Paragraph::new(composer)
+            .style(Style::new().fg(if app.draft.is_empty() { MUTED } else { INK }))
+            .block(panel(&title, app.focus == Focus::Compose)),
         compose,
     );
     if app.focus == Focus::Compose
@@ -1520,11 +1569,14 @@ fn button(
         return;
     }
     let area = Rect::new(row.x, row.y, width, 1);
-    let style = Style::default().add_modifier(if active {
-        Modifier::REVERSED
+    let style = if active {
+        Style::new()
+            .bg(ACCENT)
+            .fg(BACKGROUND)
+            .add_modifier(Modifier::BOLD)
     } else {
-        Modifier::UNDERLINED
-    });
+        Style::new().fg(MUTED).add_modifier(Modifier::UNDERLINED)
+    };
     frame.render_widget(Paragraph::new(label).style(style), area);
     hits.0.push((area, hit));
     let used = (width + 2).min(row.width);
@@ -1533,12 +1585,17 @@ fn button(
 }
 
 fn panel(title: &str, focused: bool) -> Block<'_> {
-    let style = if focused {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-    Block::bordered().title(title).border_style(style)
+    let color = if focused { ACCENT } else { BORDER };
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .style(Style::new().bg(SURFACE).fg(INK))
+        .title(Span::styled(
+            title,
+            Style::new()
+                .fg(if focused { ACCENT } else { MUTED })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .border_style(Style::new().fg(color))
 }
 
 fn draw_navigation(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, navigation: Rect) {
@@ -1600,7 +1657,7 @@ fn draw_list<'a>(
     let heights: Vec<_> = items.iter().map(ListItem::height).collect();
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        .highlight_style(Style::new().bg(SELECTED));
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, area, &mut state);
     let mut row = inner.y;
@@ -1631,22 +1688,10 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
     {
         hits.0.push((area, Hit::Pane(Focus::Messages)));
         let message = &event.message;
-        let mut text = format!("Message {}\nFrom {}", message.message, message.sender);
-        if let Some(reply) = &message.in_reply_to {
-            text.push_str(&format!("\nReply to {reply}"));
-        }
-        if let Some(actor) = message.agent.as_ref().or(message.target.as_ref()) {
-            text.push_str(&format!("\nAgent {actor}"));
-        }
-        text.push_str("\n\n");
-        for (index, line) in message.text.split('\n').enumerate() {
-            if index > 0 {
-                text.push('\n');
-            }
-            text.push_str(&visible(line));
-        }
+        let mut lines = vec![chat_author(app, message), Line::default()];
+        lines.extend(markdown_lines(&message.text));
         frame.render_widget(
-            Paragraph::new(text)
+            Paragraph::new(Text::from(lines))
                 .block(block)
                 .wrap(Wrap { trim: false })
                 .scroll((app.scroll, 0)),
@@ -1666,27 +1711,13 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
     }
     let items = view.events.iter().map(|event| {
         let message = &event.message;
-        let sender = if let Some(integration) = &message.integration {
-            visible(short(integration))
-        } else if let Ok(sender) = id(&message.sender) {
-            if app.device.as_ref().is_some_and(|local| local.id == sender) {
-                "You".into()
-            } else {
-                app.peer_label(&sender)
-            }
+        if inner.height == 1 {
+            ListItem::new(chat_author(app, message))
         } else {
-            visible(short(&message.sender))
-        };
-        let thread = message
-            .in_reply_to
-            .as_ref()
-            .map_or_else(String::new, |id| format!(" ↳{}", short(id)));
-        let text = format!("{sender}{thread}  {}", message.text);
-        ListItem::new(chat_text(
-            &text,
-            inner.width.into(),
-            inner.height.saturating_sub(1).max(1).into(),
-        ))
+            let mut text = chat_text(&message.text, inner.width.into(), (inner.height - 1).into());
+            text.lines.insert(0, chat_author(app, message));
+            ListItem::new(text)
+        }
     });
     draw_list(
         frame,
@@ -1699,21 +1730,71 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
     );
 }
 
+fn chat_author(app: &App, message: &Message) -> Line<'static> {
+    let name = app.chat_sender(message);
+    let color = if name == "You" { MUTED } else { ACCENT };
+    Line::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
+}
+
+fn markdown_lines(text: &str) -> impl Iterator<Item = Line<'static>> {
+    let mut fence = None;
+    text.split('\n').filter_map(move |line| {
+        let trimmed = line.trim_start();
+        if let Some((delimiter, count)) = fence {
+            let run = trimmed.chars().take_while(|ch| *ch == delimiter).count();
+            if run >= count && trimmed[run..].trim().is_empty() {
+                fence = None;
+                return None;
+            }
+            return Some(Line::styled(
+                visible(&line.replace('\t', "    ")),
+                Style::new().fg(READY),
+            ));
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            return Some(Line::styled(
+                visible(&line.replace('\t', "    ")),
+                Style::new().fg(READY),
+            ));
+        }
+        if let Some(delimiter @ ('`' | '~')) = trimmed.chars().next() {
+            let count = trimmed.chars().take_while(|ch| *ch == delimiter).count();
+            if count >= 3 {
+                fence = Some((delimiter, count));
+                let language = trimmed[count..].trim();
+                return (!language.is_empty())
+                    .then(|| Line::styled(visible(language), Style::new().fg(MUTED)));
+            }
+        }
+        let heading = trimmed.trim_start_matches('#');
+        let depth = trimmed.len() - heading.len();
+        if (1..=6).contains(&depth)
+            && let Some(title) = heading.strip_prefix(' ')
+        {
+            return Some(Line::styled(
+                visible(title),
+                Style::new().fg(INK).add_modifier(Modifier::BOLD),
+            ));
+        }
+        Some(Line::styled(visible(line), Style::new().fg(INK)))
+    })
+}
+
 fn chat_text(text: &str, width: usize, limit: usize) -> Text<'static> {
     let mut lines = Vec::new();
     let mut clipped = false;
-    'message: for paragraph in text.split('\n') {
+    'message: for paragraph in markdown_lines(text) {
         if lines.len() == limit {
             clipped = true;
             break;
         }
         let mut line = String::new();
         let mut used = 0;
-        let span = Span::raw(visible(paragraph));
-        for grapheme in span.styled_graphemes(Style::default()) {
+        let style = paragraph.style;
+        for grapheme in paragraph.styled_graphemes(Style::default()) {
             let cells = Span::raw(grapheme.symbol).width();
             if used != 0 && used + cells > width {
-                lines.push(Line::raw(std::mem::take(&mut line)));
+                lines.push(Line::styled(std::mem::take(&mut line), style));
                 if lines.len() == limit {
                     clipped = true;
                     break 'message;
@@ -1723,10 +1804,10 @@ fn chat_text(text: &str, width: usize, limit: usize) -> Text<'static> {
             line.push_str(grapheme.symbol);
             used += cells;
         }
-        lines.push(Line::raw(line));
+        lines.push(Line::styled(line, style));
     }
     if clipped && let [_, .., last] = lines.as_mut_slice() {
-        *last = Line::raw("… open message");
+        *last = Line::styled("… open message", Style::new().fg(MUTED));
     }
     Text::from(lines)
 }
@@ -1750,9 +1831,6 @@ fn status_text(app: &App) -> String {
         } else {
             visible(&work.state)
         });
-        if let Some(root) = &work.root {
-            details.push(format!("root {}", visible(root)));
-        }
     }
     if !app.delivery.is_empty() {
         let delivered = app
@@ -1760,20 +1838,18 @@ fn status_text(app: &App) -> String {
             .iter()
             .filter(|status| status.acknowledged)
             .count();
-        let attempts: u64 = app
-            .delivery
-            .iter()
-            .map(|status| u64::from(status.attempts))
-            .sum();
-        details.push(format!(
-            "Last delivery {delivered}/{} acknowledged · {attempts} attempts",
-            app.delivery.len()
-        ));
+        details.push(if delivered == app.delivery.len() {
+            "Delivered".into()
+        } else if app.delivery.len() == 1 {
+            "Sending…".into()
+        } else {
+            format!("Delivered to {delivered} of {} peers", app.delivery.len())
+        });
     }
     if view.gap {
-        details.push("Older events unavailable".into());
+        details.push("Older messages unavailable".into());
     } else if view.more {
-        details.push("Replaying events".into());
+        details.push("Loading messages…".into());
     }
     details.join(" · ")
 }

@@ -241,7 +241,8 @@ fn display_cannot_execute_terminal_controls_from_a_signed_message() {
     assert!(rendered.contains("safe�[2J�review"), "{rendered}");
     assert!(!rendered.contains('\x1b'));
     assert!(!rendered.contains('\u{202e}'));
-    assert!(rendered.contains("↳0606060606"));
+    assert!(!rendered.contains("0606060606"));
+    assert!(rendered.contains("Agent"));
 }
 
 fn render_hits(app: &App) -> HitMap {
@@ -562,4 +563,49 @@ fn replies_wrap_in_the_timeline_and_each_line_opens_the_message() {
     );
     assert!(app.detail);
     assert_eq!(app.views[&destination].selected, 1);
+}
+
+#[test]
+fn chat_styles_markdown_and_identifies_the_sender_without_internal_ids() {
+    let mut app = app();
+    app.peer_labels
+        .insert(hex::encode(PEER), "Claude Code".into());
+    app.peer = Some(PEER);
+    let destination = app.conversation().unwrap();
+    let text = "## A small change\n\n```rust\n    let enabled = true;\n```\n\nFile: summary.md";
+    app.views.entry(destination).or_default().append(EventPage {
+        events: vec![event(1, text)],
+        cursor: 1,
+        gap: false,
+        more: false,
+    });
+    let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw(frame, &app);
+        })
+        .unwrap();
+    let backend = terminal.backend();
+    let width = usize::from(backend.buffer().area.width);
+    let rows: Vec<_> = backend
+        .buffer()
+        .content()
+        .chunks(width)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect();
+    let (row, column) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.find("let enabled")
+                .map(|byte| (row, line[..byte].chars().count()))
+        })
+        .unwrap();
+    assert_eq!(backend.buffer().content()[row * width + column].fg, READY);
+    assert!(rows.iter().any(|row| row.contains("Claude Code")));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("A small change") && !row.contains("##"))
+    );
+    assert!(rows.iter().all(|row| !row.contains("0606060606")));
 }
