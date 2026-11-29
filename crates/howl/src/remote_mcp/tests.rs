@@ -287,6 +287,16 @@ async fn oauth_discovery_is_loopback_only_and_uncertain_tokens_fail_closed() {
         .await
         .unwrap();
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    config["oauth"]["grants"] = json!([]);
+    std::fs::write(&path, config.to_string()).unwrap();
+    let revoked = client
+        .post(format!("{base}{ENDPOINT}"))
+        .header(header::HOST, "howl.example.test")
+        .bearer_auth(READ_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
     config["grants"] = json!([grant("legacy", READ_TOKEN, u64::MAX, "read")]);
     std::fs::write(&path, config.to_string()).unwrap();
     assert!(load_config(&path).await.is_err());

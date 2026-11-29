@@ -125,7 +125,6 @@ impl Config {
             && https_url(&self.provider.introspection_endpoint)
             && valid_claim(&self.provider.client_id)
             && self.provider.client_secret_file.is_absolute()
-            && !self.grants.is_empty()
             && self.grants.iter().all(|grant| {
                 valid_integration_id(&grant.id)
                     && ids.insert(&grant.id)
@@ -232,6 +231,9 @@ impl Verifier {
     async fn inspect(&self, config: &Config, token: &str) -> Result<Verified, Denial> {
         if self.provider != config.provider {
             return Err(Denial::Unavailable);
+        }
+        if config.grants.is_empty() {
+            return Err(Denial::Invalid);
         }
         let _slot = self
             .requests
