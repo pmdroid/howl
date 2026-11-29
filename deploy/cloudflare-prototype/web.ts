@@ -56,12 +56,13 @@ async function beginLogin(env: Env) {
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/, "");
-  const stored = await db
-    .prepare(`
+  const [stored] = await db.batch([
+    db
+      .prepare(`
     INSERT INTO web_logins (state_digest, verifier_digest, expires_at)
     SELECT ?, ?, unixepoch() + 600 WHERE (SELECT COUNT(*) FROM web_logins WHERE expires_at > unixepoch()) < 4096`)
-    .bind(await digest(state), hash)
-    .run();
+      .bind(await digest(state), hash),
+  ]);
   requireValue(stored.meta.changes === 1, 429);
   const query = new URLSearchParams({
     client_id: clientId,

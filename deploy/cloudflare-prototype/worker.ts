@@ -26,13 +26,13 @@ async function begin(env: Env, request: Request) {
   const id = randomId();
   const secret = randomId();
   const nonce = randomId();
-  const created = await env.DB.prepare(`
+  const [created] = await env.DB.batch([
+    env.DB.prepare(`
     INSERT INTO device_links (id, secret_digest, device, public_key, fingerprint, name, peer, native_nonce, expires_at, requested_at)
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, unixepoch() + 600, unixepoch()
     WHERE (SELECT COUNT(*) FROM device_links WHERE native_account IS NULL AND expires_at > unixepoch()) < 4096
-  `)
-    .bind(id, await digest(secret), device, key, fingerprint, name.trim(), peer, nonce)
-    .run();
+  `).bind(id, await digest(secret), device, key, fingerprint, name.trim(), peer, nonce),
+  ]);
   requireValue(created.meta.changes === 1, 429);
   return reply({ id, secret, nonce, expires_in: 600 }, 201);
 }
@@ -84,7 +84,7 @@ async function decide(env: Env, request: Request, account: string, fixed?: "appr
   const result = await env.DB.prepare(`
     UPDATE device_links SET state = ?, approved_at = CASE WHEN ? = 'approved' THEN unixepoch() END
     WHERE native_account = ? AND device = ? AND fingerprint = ? AND state = 'pending'
-      AND expires_at > unixepoch() AND (? IS NULL OR secret_digest = ?)
+      AND expires_at > unixepoch() AND (CAST(? AS TEXT) IS NULL OR secret_digest = ?)
     RETURNING state
   `)
     .bind(state, state, account, device, fingerprint, secretDigest, secretDigest)
@@ -92,7 +92,7 @@ async function decide(env: Env, request: Request, account: string, fixed?: "appr
   if (result) return reply(result);
   const existing = await env.DB.prepare(`
     SELECT state FROM device_links WHERE native_account = ? AND device = ? AND fingerprint = ?
-      AND (state = 'denied' OR expires_at > unixepoch()) AND (? IS NULL OR secret_digest = ?)
+      AND (state = 'denied' OR expires_at > unixepoch()) AND (CAST(? AS TEXT) IS NULL OR secret_digest = ?)
     ORDER BY expires_at DESC LIMIT 1
   `)
     .bind(account, device, fingerprint, secretDigest, secretDigest)
@@ -102,7 +102,7 @@ async function decide(env: Env, request: Request, account: string, fixed?: "appr
   return reply(existing);
 }
 
-export default {
+export const controlPlane = {
   async fetch(request: Request, env: Env) {
     try {
       const { pathname } = new URL(request.url);
@@ -165,3 +165,5 @@ export default {
     ]);
   },
 };
+
+export default controlPlane;

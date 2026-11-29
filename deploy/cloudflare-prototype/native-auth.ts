@@ -138,12 +138,18 @@ async function challenge(env: Env, request: Request) {
     operation === "refresh" || operation === "revoke",
   );
   const nonce = randomId();
-  const inserted = await env.DB.prepare(`
+  const [inserted] = await env.DB.batch([
+    env.DB.prepare(`
     INSERT INTO control_challenges (nonce, session_id, operation, token_digest, expires_at)
     SELECT ?, ?, ?, ?, unixepoch() + 60
-    WHERE (SELECT COUNT(*) FROM control_challenges WHERE session_id = ? AND expires_at > unixepoch()) < 128`)
-    .bind(nonce, session.id, operation, session.tokenDigest, session.id)
-    .run();
+    WHERE (SELECT COUNT(*) FROM control_challenges WHERE session_id = ? AND expires_at > unixepoch()) < 128`).bind(
+      nonce,
+      session.id,
+      operation,
+      session.tokenDigest,
+      session.id,
+    ),
+  ]);
   requireValue(inserted.meta.changes === 1, 429);
   return reply({ nonce });
 }
@@ -165,7 +171,7 @@ export async function prepareCredentials(
       db
         .prepare(`
       INSERT INTO control_tokens (digest, session_id, refresh, expires_at)
-      SELECT ?, id, ?, CASE WHEN ? = 1 THEN expires_at ELSE MIN(expires_at, unixepoch() + 300) END
+      SELECT ?, id, ?, CASE WHEN ? = 1 OR expires_at < unixepoch() + 300 THEN expires_at ELSE unixepoch() + 300 END
       FROM control_sessions WHERE id = ? AND (${condition})`)
         .bind(await digest(decodeHex(token)), kind, kind, session.id, ...inputs),
     );

@@ -495,7 +495,7 @@ async function pollNative(env: Env, request: Request, id: string) {
     device_id: link.device,
     signing_key: link.public_key,
   };
-  const tokens = await prepareCredentials(db, session, "1", []);
+  const tokens = await prepareCredentials(db, session, "TRUE", []);
   const sealed = await seal(env, linkContext, encoder.encode(JSON.stringify(tokens.value)));
   const [lock] = await db.batch([
     db
