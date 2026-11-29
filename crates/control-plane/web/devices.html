@@ -33,33 +33,37 @@
     <div id="dashboard" hidden>
       <dl id="network"><dt>Network ID</dt><dd><code></code></dd></dl>
       <p id="transfer" hidden></p>
-      <section id="team" hidden>
-        <h2>Invite a teammate</h2>
-        <form id="invite-form" class="invite-form">
-          <label for="invite-login">GitHub username</label>
-          <input id="invite-login" placeholder="@username" autocomplete="off" spellcheck="false" maxlength="40" required>
-          <button class="primary">Create invite code</button>
-        </form>
-        <div id="invite-result" class="invite-form" hidden>
-          <label for="invite-code">Invite code</label>
-          <input id="invite-code" readonly autocomplete="off" spellcheck="false">
-          <p id="invite-help"></p>
-          <button id="copy-invite" type="button">Copy code</button>
+      <div class="dashboard-sections">
+        <div class="device-listing">
+          <section id="requests">
+            <div class="section-heading">
+              <h2>Pending requests</h2>
+              <button id="refresh">Refresh</button>
+            </div>
+            <p id="instructions">Match the full fingerprint with the one on the requesting device before approving it.</p>
+            <ul id="pending"></ul>
+            <p id="empty">No devices are waiting for approval.</p>
+          </section>
+          <details id="members" open>
+            <summary>Approved devices</summary>
+            <ul id="approved"></ul>
+          </details>
         </div>
-      </section>
-      <section id="requests">
-        <div class="section-heading">
-          <h2>Pending requests</h2>
-          <button id="refresh">Refresh</button>
-        </div>
-        <p id="instructions">Match the full fingerprint with the one on the requesting device before approving it.</p>
-        <ul id="pending"></ul>
-        <p id="empty">No devices are waiting for approval.</p>
-      </section>
-      <details id="members" open>
-        <summary>Approved devices</summary>
-        <ul id="approved"></ul>
-      </details>
+        <section id="team" hidden>
+          <h2>Invite a teammate</h2>
+          <form id="invite-form" class="invite-form">
+            <label for="invite-login">GitHub username</label>
+            <input id="invite-login" placeholder="@username" autocomplete="off" spellcheck="false" maxlength="40" required>
+            <button class="primary">Create invite code</button>
+          </form>
+          <div id="invite-result" class="invite-form" hidden>
+            <label for="invite-code">Invite code</label>
+            <input id="invite-code" readonly autocomplete="off" spellcheck="false">
+            <p id="invite-help"></p>
+            <button id="copy-invite" type="button">Copy code</button>
+          </div>
+        </section>
+      </div>
       <button id="mailbox" hidden>Enable offline mailbox</button>
     </div>
     <a id="leave-link" href="/devices" hidden>Cancel and return to devices</a>
