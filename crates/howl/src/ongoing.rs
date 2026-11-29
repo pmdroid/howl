@@ -72,7 +72,7 @@ struct Conversation {
     #[serde(default)]
     schedules: Vec<Schedule>,
     #[serde(skip)]
-    member_channel: bool,
+    member_channel: Option<Id>,
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -285,7 +285,7 @@ where
         let conversation = Arc::new(conversation);
         if conversation.channel_replies.is_some() {
             public_channels
-                .entry(conversation.channel)
+                .entry((conversation.channel, conversation.peer))
                 .or_insert_with(|| conversation.clone());
             threads.spawn(run(
                 context.clone(),
@@ -314,14 +314,14 @@ where
                 .map_err(io::Error::other)?,
             _ = discover.tick(), if !public_channels.is_empty() => {
                 for channel in member::ids(&context.state)? {
-                    if public_channels.contains_key(&channel) {
+                    if public_channels.range((channel, [0; 32])..=(channel, [u8::MAX; 32])).next().is_some() {
                         continue;
                     }
                     let Ok(roster) = Channel::load(&context.state, &context.identity, &channel) else {
                         continue;
                     };
-                    let Some((source, _, _)) = member::details(&roster) else { continue };
-                    let Some(parent) = public_channels.get(&source) else { continue };
+                    let Some((source, creator, _)) = member::details(&roster) else { continue };
+                    let Some(parent) = public_channels.get(&(source, creator)) else { continue };
                     let conversation = Arc::new(Conversation {
                         channel,
                         peer: *context.identity.certificate().device_id(),
@@ -335,9 +335,9 @@ where
                         _retired_work_controls: None,
                         peers: Vec::new(),
                         schedules: Vec::new(),
-                        member_channel: true,
+                        member_channel: Some(creator),
                     });
-                    public_channels.insert(channel, conversation.clone());
+                    public_channels.insert((channel, creator), conversation.clone());
                     threads.spawn(run(context.clone(), conversation, None, None, true, stopping.clone()));
                 }
             }
@@ -403,7 +403,7 @@ where
             close(&mut session).await;
             stop_turns(&cancel_turns, &mut turns).await?;
             delivery
-                .prepare_thread(thread, conversation.member_channel)
+                .prepare_thread(thread, conversation.member_channel.is_some())
                 .map_err(io::Error::other)?;
             active = Some(thread.scope);
         }
@@ -436,7 +436,7 @@ where
         });
         let now = i64::try_from(node::unix_time()?).map_err(io::Error::other)?;
         let input = if let Some(rules) = channel_rules {
-            let members = if conversation.member_channel {
+            let members = if conversation.member_channel.is_some() {
                 let Ok(roster) = Channel::load(&context.state, &context.identity, &thread.channel)
                 else {
                     continue;
@@ -565,7 +565,10 @@ fn authorized<F>(
             ));
         }
     }
-    let peer = if conversation.member_channel {
+    let peer = if let Some(creator) = conversation.member_channel {
+        if !roster.allows(&creator, ChannelPermission::Send) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         local
     } else {
         PeerTrust::open(&context.state)?.pinned(&conversation.peer)?
