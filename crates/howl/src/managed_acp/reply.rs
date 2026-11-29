@@ -179,7 +179,7 @@ fn append_attachment(output: &mut String, block: &impl Serialize) -> io::Result<
         let end = entry.floor_char_boundary(budget - 6);
         output.push_str(&entry[..end]);
         if end < entry.len() {
-            output.push_str("…");
+            output.push('…');
         }
         output.push_str("\n\n");
     }

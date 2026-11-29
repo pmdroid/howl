@@ -1746,7 +1746,16 @@ fn markdown_lines(text: &str) -> impl Iterator<Item = Line<'static>> {
                 fence = None;
                 return None;
             }
-            return Some(Line::styled(visible(line), Style::new().fg(READY)));
+            return Some(Line::styled(
+                visible(&line.replace('\t', "    ")),
+                Style::new().fg(READY),
+            ));
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            return Some(Line::styled(
+                visible(&line.replace('\t', "    ")),
+                Style::new().fg(READY),
+            ));
         }
         if let Some(delimiter @ ('`' | '~')) = trimmed.chars().next() {
             let count = trimmed.chars().take_while(|ch| *ch == delimiter).count();
@@ -1767,12 +1776,7 @@ fn markdown_lines(text: &str) -> impl Iterator<Item = Line<'static>> {
                 Style::new().fg(INK).add_modifier(Modifier::BOLD),
             ));
         }
-        let style = if line.starts_with("    ") {
-            Style::new().fg(READY)
-        } else {
-            Style::new().fg(INK)
-        };
-        Some(Line::styled(visible(line), style))
+        Some(Line::styled(visible(line), Style::new().fg(INK)))
     })
 }
 
