@@ -293,6 +293,11 @@ async fn main() -> ExitCode {
         [command, state, channel] if command == "read" => {
             parse_id(channel).and_then(|channel| node::read(Path::new(state), channel))
         }
+        [command] if command == "tui" => tui::run_local(None).await,
+        [command, flag, state] if command == "tui" && flag == "--local" => {
+            tui::run_local(Some(Path::new(state))).await
+        }
+        [command, flag] if command == "tui" && flag == "--local" => tui::run_local(None).await,
         [command, state] if command == "tui" => tui::run(Path::new(state)).await,
         [command, state, channel] if command == "agents" => parse_id(channel)
             .and_then(|channel| LocalInteraction::new(Path::new(state)).agents(channel))

@@ -42,6 +42,7 @@ use crate::{
     project::{self, Project},
 };
 
+mod local;
 mod skills;
 use skills::Skills;
 
@@ -1216,6 +1217,26 @@ impl Drop for TerminalCleanup {
     }
 }
 
+pub async fn run_local(state: Option<&Path>) -> io::Result<()> {
+    let default;
+    let state = match state {
+        Some(state) => state,
+        None => {
+            let root = std::env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+                })
+                .ok_or_else(|| invalid("Set HOME or XDG_STATE_HOME for local chat."))?;
+            let root = root.join("howl");
+            std::fs::create_dir_all(&root)?;
+            default = root.join("local-chat");
+            &default
+        }
+    };
+    local::run(state).await
+}
+
 pub async fn run(state: &Path) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(invalid(
@@ -1966,6 +1987,10 @@ fn markdown_lines(text: &str) -> impl Iterator<Item = Line<'static>> {
         }
         Some(Line::styled(visible(line), Style::new().fg(INK)))
     })
+}
+
+fn bubble_width(width: usize) -> usize {
+    (width.saturating_mul(3) / 4).clamp(1, 75)
 }
 
 fn chat_text(text: &str, width: usize, limit: usize) -> Text<'static> {
