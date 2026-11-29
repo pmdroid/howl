@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     UNIQUE (stream, sequence)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS outbox_message ON outbox(substr(stream, 1, 96), message);
+CREATE INDEX IF NOT EXISTS outbox_expiring_frame ON outbox(expires)
+    WHERE expires <> X'0000000000000000' AND frame IS NOT NULL;
 CREATE TABLE IF NOT EXISTS recipients (
     envelope INTEGER NOT NULL REFERENCES outbox(id),
     device BLOB NOT NULL,
@@ -65,6 +67,9 @@ CREATE TABLE IF NOT EXISTS inbox (
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_message ON inbox(substr(stream, 1, 96), message);
 CREATE INDEX IF NOT EXISTS inbox_channel_events ON inbox(substr(stream, 1, 32), id)
     WHERE body IS NOT NULL AND kind IN (1, 3, 4);
+CREATE INDEX IF NOT EXISTS inbox_reply_activity ON inbox(substr(stream, 1, 96), expires) WHERE kind = 6;
+CREATE INDEX IF NOT EXISTS inbox_reply_activity_expiring_frame ON inbox(expires)
+    WHERE kind = 6 AND frame IS NOT NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS chat_search USING fts5(body);
 CREATE TABLE IF NOT EXISTS conflicts (
     inbox_id INTEGER NOT NULL REFERENCES inbox(id),
@@ -109,6 +114,7 @@ CREATE TABLE IF NOT EXISTS agent_replies (
     in_reply_to BLOB NOT NULL CHECK (length(in_reply_to) = 32),
     context_digest BLOB NOT NULL CHECK (length(context_digest) = 32)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS agent_replies_source ON agent_replies(in_reply_to);
 CREATE TABLE IF NOT EXISTS integration_events (
     cursor INTEGER PRIMARY KEY REFERENCES inbox(id),
     actor BLOB NOT NULL CHECK (length(actor) = 32)

@@ -28,6 +28,49 @@ fn frame(sender: Device, message: u8, expires_at: u64) -> Frame {
 }
 
 #[test]
+fn expiring_reply_activity_preserves_the_inbox_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let signer = SigningKey::from_bytes(&[10; 32]);
+    let mut store = DeliveryStore::open(&root.path().join("delivery.db"), &[9; 32], LOCAL).unwrap();
+    store.set_epoch(CHANNEL, 1).unwrap();
+    store
+        .accept_authenticated(
+            frame(PEER, 20, 25),
+            b"encrypted activity",
+            Payload::ReplyActivity {
+                in_reply_to: [21; 32],
+            },
+            10,
+            &signer,
+        )
+        .unwrap();
+    let cursor = store.connection.last_insert_rowid();
+    store.claim_due(None, 25, 10).unwrap();
+    let bytes = store
+        .connection
+        .query_row("SELECT frame FROM inbox WHERE id = ?1", [cursor], |row| {
+            row.get::<_, Option<Vec<u8>>>(0)
+        })
+        .unwrap();
+    assert!(bytes.is_none());
+    store
+        .accept_authenticated(
+            Frame {
+                sequence: 2,
+                ..frame(PEER, 22, 0)
+            },
+            b"encrypted chat",
+            Payload::Chat("next message"),
+            26,
+            &signer,
+        )
+        .unwrap();
+    let events = store.channel_events(CHANNEL, cursor as u64, 10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].message.body, Body::Chat("next message".into()));
+}
+
+#[test]
 fn signed_peer_cancellation_is_sender_scoped_and_survives_reordered_delivery() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("delivery.db");

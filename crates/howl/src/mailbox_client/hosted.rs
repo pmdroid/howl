@@ -109,6 +109,9 @@ fn may_deposit(
     bytes: &[u8],
 ) -> io::Result<bool> {
     let metadata = inspect_unverified(bytes).map_err(io::Error::other)?;
+    if metadata.intent == howl_envelope::Intent::ReplyActivity {
+        return Ok(false);
+    }
     let routing = metadata.routing;
     if routing.sender.account != sender.account || routing.sender.device != sender.device {
         return Err(io::Error::new(

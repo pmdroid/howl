@@ -36,6 +36,31 @@ fn app() -> App {
 }
 
 #[test]
+fn reply_activity_stays_out_of_the_timeline_and_clears_when_expired() {
+    let mut app = app();
+    app.peer = Some(PEER);
+    app.peer_labels
+        .insert(hex::encode(PEER), "Claude Code".into());
+    let dm = app.conversation().unwrap();
+    let now = node::unix_time().unwrap();
+    let view = app.views.entry(dm).or_default();
+    view.append(EventPage {
+        events: Vec::new(),
+        cursor: 0,
+        gap: false,
+        more: false,
+        reply_activity_until: Some(now + 15),
+    });
+    assert!(view.events.is_empty());
+    assert_eq!(status_text(&app), "Claude Code is working on a reply…");
+    app.peer = None;
+    assert!(status_text(&app).is_empty());
+    app.peer = Some(PEER);
+    app.views.get_mut(&dm).unwrap().reply_activity_until = Some(now);
+    assert!(status_text(&app).is_empty());
+}
+
+#[test]
 fn legacy_mentions_preserve_existing_targets_and_escape_as_chat() {
     let mut app = app();
     app.focus = Focus::Compose;
@@ -84,12 +109,14 @@ fn cursor_deduplicates_reconnect_and_permission_loss_clears_the_view() {
         cursor: 3,
         gap: false,
         more: false,
+        reply_activity_until: None,
     });
     view.append(EventPage {
         events: vec![event(3, "duplicate"), event(4, "third")],
         cursor: 8,
         gap: true,
         more: false,
+        reply_activity_until: None,
     });
     assert_eq!(view.events.len(), 3);
     assert_eq!(view.cursor, 8);
@@ -110,6 +137,7 @@ fn cursor_deduplicates_reconnect_and_permission_loss_clears_the_view() {
                 cursor: 10,
                 gap: false,
                 more: false,
+                reply_activity_until: None,
             }),
             workflows: None,
         }),
@@ -191,6 +219,7 @@ fn remote_cancellation_is_scoped_to_an_outgoing_human_wake() {
         cursor: 1,
         gap: false,
         more: false,
+        reply_activity_until: None,
     });
     assert!(matches!(
         app.remote_cancel(None).unwrap(),
@@ -224,6 +253,7 @@ fn display_cannot_execute_terminal_controls_from_a_signed_message() {
             cursor: 1,
             gap: false,
             more: false,
+            reply_activity_until: None,
         });
     let mut terminal = Terminal::new(TestBackend::new(110, 23)).unwrap();
     terminal
@@ -531,6 +561,7 @@ fn replies_wrap_in_the_timeline_and_each_line_opens_the_message() {
         cursor: 2,
         gap: false,
         more: false,
+        reply_activity_until: None,
     });
     app.views.insert(destination, view);
     let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
@@ -578,6 +609,7 @@ fn chat_styles_markdown_and_identifies_the_sender_without_internal_ids() {
         cursor: 1,
         gap: false,
         more: false,
+        reply_activity_until: None,
     });
     let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
     terminal

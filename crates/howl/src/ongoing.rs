@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     sync::watch,
     task::JoinSet,
-    time::{interval, timeout},
+    time::{Instant, interval, timeout},
 };
 
 use crate::{
@@ -35,6 +35,7 @@ use crate::{
 
 const TICK: Duration = Duration::from_secs(1);
 const TURN_LIMIT: Duration = Duration::from_secs(120);
+const REPLY_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -605,15 +606,23 @@ where
     };
     tokio::pin!(run);
     let mut guard = interval(TICK);
+    let mut next_activity = Instant::now();
     loop {
         tokio::select! {
+            biased;
             _ = stopping.changed() => return Err(io::ErrorKind::Interrupted.into()),
+            result = &mut run => return result,
             _ = guard.tick() => {
                 if authorized(context, conversation, thread.origin)?.scope != thread.scope {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
+                if let Some(message) = input.reply_activity
+                    && Instant::now() >= next_activity
+                {
+                    next_activity = Instant::now() + REPLY_ACTIVITY_INTERVAL;
+                    let _ = node::queue_reply_activity(&context.state, &context.identity, thread, conversation.route(), message);
+                }
             }
-            result = &mut run => return result,
         }
     }
 }

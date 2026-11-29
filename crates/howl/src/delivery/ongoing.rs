@@ -29,6 +29,7 @@ pub(crate) struct Input {
     pub sender: Id,
     pub source: Source,
     pub text: String,
+    pub reply_activity: Option<Id>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -152,6 +153,7 @@ impl DeliveryStore {
         let mut github_pull_requests = None;
         let mut parent = None;
         let mut shared = None;
+        let mut reply_activity = None;
         let mut sender = thread.origin.unwrap_or(thread.peer.device);
         let selected = if let Some((id, result)) = completed {
             tx.execute("UPDATE ongoing_work SET reported = 1 WHERE id = ?1", [id])?;
@@ -208,6 +210,8 @@ impl DeliveryStore {
                 )?;
                 if channel_post {
                     shared = shared_thread.map(|(_, id)| id);
+                } else if thread.origin.is_none() {
+                    reply_activity = Some(source);
                 }
                 Some((source, text, Source::DirectMessage))
             } else {
@@ -240,6 +244,7 @@ impl DeliveryStore {
                 sender,
                 source,
                 text,
+                reply_activity,
             })
         } else {
             None

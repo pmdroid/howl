@@ -89,6 +89,7 @@ struct ConversationView {
     gap: bool,
     more: bool,
     workflows: Vec<WorkflowView>,
+    reply_activity_until: Option<u64>,
 }
 
 impl ConversationView {
@@ -96,6 +97,7 @@ impl ConversationView {
         let following = self.selected.saturating_add(1) >= self.events.len();
         self.gap |= page.gap;
         self.more = page.more;
+        self.reply_activity_until = page.reply_activity_until;
         for event in page.events {
             if event.cursor <= self.cursor {
                 continue;
@@ -1820,6 +1822,16 @@ fn status_text(app: &App) -> String {
     if !app.notice.is_empty() {
         details.push(visible(&app.notice));
     }
+    let working_peer = app.peer.filter(|_| {
+        view.reply_activity_until
+            .is_some_and(|expires| node::unix_time().is_ok_and(|now| now < expires))
+    });
+    if let Some(peer) = working_peer {
+        let name = app
+            .named_peer(&hex::encode(peer))
+            .unwrap_or_else(|| "Agent".into());
+        details.push(format!("{name} is working on a reply…"));
+    }
     let workflow = view.workflows.iter().find(|work| {
         app.peer.is_none_or(|peer| {
             id(&work.target).is_ok_and(|target| AgentRole::matches_agent_id(&peer, &target))
@@ -1832,7 +1844,7 @@ fn status_text(app: &App) -> String {
             visible(&work.state)
         });
     }
-    if !app.delivery.is_empty() {
+    if working_peer.is_none() && !app.delivery.is_empty() {
         let delivered = app
             .delivery
             .iter()
