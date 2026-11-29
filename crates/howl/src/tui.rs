@@ -517,6 +517,10 @@ impl App {
 }
 
 enum Action {
+    CreateTask {
+        channel: Id,
+        text: String,
+    },
     Post {
         channel: Id,
         text: String,
@@ -754,12 +758,16 @@ impl App {
             )));
         }
         if let Some(task) = input.strip_prefix(":task ") {
+            if let Some((channel, None)) = self.conversation() {
+                return Ok(Some(Action::CreateTask {
+                    channel,
+                    text: task.trim().to_owned(),
+                }));
+            }
             return self.task(task, AgentRole::default()).map(Some);
         }
         if input == ":task" {
-            return Err(invalid(
-                "Enter :task followed by a task for the selected agent.",
-            ));
+            return Err(invalid("Enter :task followed by a task description."));
         }
         if input == ":ask" {
             return Err(invalid("Enter :ask @name followed by your message."));
@@ -1019,6 +1027,18 @@ impl Action {
         }
         let local = LocalInteraction::new(&state);
         let (channel, receipt) = match self {
+            Self::CreateTask { channel, text } => {
+                let answer = crate::task_threads::execute(
+                    &state,
+                    channel,
+                    crate::task_threads::Command::Create { text },
+                )
+                .await?;
+                let task = answer["task"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid task receipt"))?;
+                return Ok(Outcome::Sent((channel, id(task)?)));
+            }
             Self::Post { channel, text } => (channel, local.post(channel, &text).await?),
             Self::Direct {
                 channel,
@@ -1820,8 +1840,27 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
     {
         hits.0.push((area, Hit::Pane(Focus::Messages)));
         let message = &event.message;
-        let mut lines = vec![chat_author(app, message), Line::default()];
-        lines.extend(markdown_lines(chat_body(event)));
+        let task = match message.role {
+            Some("task") => Some(message.message.as_str()),
+            Some("task_update") => message.in_reply_to.as_deref(),
+            _ => None,
+        };
+        let mut lines = Vec::new();
+        for item in view.events.iter().filter(|item| match task {
+            Some(task) => {
+                (item.message.role == Some("task") && item.message.message == task)
+                    || (item.message.role == Some("task_update")
+                        && item.message.in_reply_to.as_deref() == Some(task))
+            }
+            None => item.cursor == event.cursor,
+        }) {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(chat_author(app, &item.message));
+            lines.push(Line::default());
+            lines.extend(markdown_lines(chat_body(item)));
+        }
         frame.render_widget(
             Paragraph::new(Text::from(lines))
                 .block(block)
@@ -2038,7 +2077,7 @@ fn draw_device(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ":connect LISTEN [RELAY]   :disconnect   :refresh   :device".into(),
         ":route ADDRESS  (with a direct peer selected)".into(),
         ":repo PATH  (select a repository for the channel)".into(),
-        ":task TEXT  (send a signed task to the selected agent)".into(),
+        ":task TEXT  (open a channel task or assign a direct task)".into(),
         ":cancel [ROOT]  (pause a signed local workflow)".into(),
         ":cancel-wake [MESSAGE]  (cancel an outgoing wake in the direct conversation)".into(),
         ":enroll authority".into(),

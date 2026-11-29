@@ -56,6 +56,23 @@ if (process.argv[2] === "work") {
       additionalProperties: false,
     },
   });
+  tools.push({
+    name: "task_thread",
+    description: "Use the encrypted channel task board. List or read threads, create a task, claim or renew a lease, and post progress or complete. Work starts when a claim returns an applied outcome with your lease.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { enum: ["list", "read", "outcome", "create", "claim", "renew", "progress", "complete"] },
+        task: { type: "string", description: "Full task ID for read, outcome, claim, renew, progress, and complete." },
+        request: { type: "string", description: "Use with outcome to check a pending request." },
+        lease: { type: "string", description: "Current lease ID for renew, progress, and complete." },
+        seconds: { type: "integer", minimum: 5, maximum: 3600, description: "Lease duration for claim and renew." },
+        text: { type: "string", description: "Task description, progress, or result." },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  });
 }
 
 if (editable) {

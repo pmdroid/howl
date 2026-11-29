@@ -36,6 +36,45 @@ fn app() -> App {
 }
 
 #[test]
+fn channel_tasks_open_a_thread_in_the_message_pane() {
+    let mut app = app();
+    app.draft = ":task Verify the fixture".into();
+    assert!(
+        matches!(app.submit().unwrap(), Some(Action::CreateTask { channel: CHANNEL, text }) if text == "Verify the fixture")
+    );
+    let mut root = event(1, "Verify the fixture");
+    root.message.role = Some("task");
+    root.message.in_reply_to = None;
+    let task = root.message.message.clone();
+    let mut result = event(3, "Fixture passed");
+    result.message.role = Some("task_update");
+    result.message.message = hex::encode([7; 32]);
+    result.message.in_reply_to = Some(task);
+    let mut other = event(2, "Other channel message");
+    other.message.message = hex::encode([8; 32]);
+    let mut view = ConversationView::default();
+    view.events.extend([root, other, result]);
+    app.views.insert((CHANNEL, None), view);
+    app.detail = true;
+    let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw(frame, &app);
+        })
+        .unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("Verify the fixture"));
+    assert!(screen.contains("Fixture passed"));
+    assert!(!screen.contains("Other channel message"));
+}
+
+#[test]
 fn asking_in_a_channel_keeps_the_message_in_the_channel() {
     let mut app = app();
     app.peer_labels

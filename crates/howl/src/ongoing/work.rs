@@ -89,6 +89,7 @@ pub(crate) struct WorkTools {
     thread: OngoingThread,
     grant: Option<WorkGrant>,
     peers: Vec<AgentPeer>,
+    task_threads: bool,
     asking_turn: AtomicI64,
     sending_peer: Arc<tokio::sync::Mutex<()>>,
 }
@@ -134,16 +135,25 @@ impl WorkTools {
         conversation: &Conversation,
         snapshot: &Snapshot,
         sending_peer: Arc<tokio::sync::Mutex<()>>,
+        channel_mode: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             state,
             thread,
-            grant: conversation.work_policy.map(|policy| WorkGrant {
-                policy,
-                commit: snapshot.commit().to_owned(),
-                selection: snapshot.selection(),
-            }),
-            peers: conversation.peers.clone(),
+            grant: conversation
+                .work_policy
+                .filter(|_| !channel_mode)
+                .map(|policy| WorkGrant {
+                    policy,
+                    commit: snapshot.commit().to_owned(),
+                    selection: snapshot.selection(),
+                }),
+            peers: if channel_mode {
+                Vec::new()
+            } else {
+                conversation.peers.clone()
+            },
+            task_threads: conversation.channel_replies.is_some() && thread.origin.is_none(),
             asking_turn: AtomicI64::new(0),
             sending_peer,
         })
@@ -170,6 +180,13 @@ impl WorkTools {
                 .start(arguments, grant)
                 .map(|id| format!("Work {id} queued.")),
             ("send_peer", _) if turn > 0 => self.send_peer(arguments, turn).await,
+            ("task_thread", _) if self.task_threads => {
+                self.authorized_store()?;
+                let command = serde_json::from_value(arguments).map_err(io::Error::other)?;
+                let result =
+                    crate::task_threads::execute(&self.state, self.thread.channel, command).await?;
+                Ok(result.to_string())
+            }
             _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
     }
