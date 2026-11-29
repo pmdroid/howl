@@ -1,0 +1,38 @@
+:root {
+  color-scheme: dark;
+  --background: #11140f;
+  --foreground: #eef2e9;
+  --surface: #171b15;
+  --secondary: #22291e;
+  --muted: #252d21;
+  --muted-foreground: #adbba4;
+  --primary: #c2f478;
+  --primary-foreground: #192510;
+  --border: #384334;
+  --input: #596851;
+  --ring: var(--primary);
+  --destructive: #ffb5a2;
+  --destructive-background: #30221d;
+  --selection: #27381e;
+  --selection-border: #5c744a;
+  --code-background: #0c100b;
+  --font-ui: system-ui, sans-serif;
+  --font-terminal: ui-monospace, "SF Mono", Consolas, "Liberation Mono", monospace;
+  --radius: .25rem;
+  --bar-height: 3.5rem;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--foreground); background: var(--background); font: .9375rem/1.5 var(--font-ui); }
+[hidden] { display: none !important; }
+::selection { background: var(--primary); color: var(--primary-foreground); }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+html { scrollbar-color: var(--input) var(--background); }
+button, input, select, textarea { font: inherit; color: inherit; }
+input, select, textarea { accent-color: var(--primary); caret-color: var(--primary); }
+input::placeholder, textarea::placeholder { color: var(--muted-foreground); }
+code, kbd, pre { font-family: var(--font-terminal); }
+code, time { font-variant-numeric: tabular-nums; }
+a { color: var(--primary); text-underline-offset: .2em; }
+.wordmark { display: inline-flex; align-items: center; gap: .65rem; color: var(--foreground); font: 700 1.08rem/1 var(--font-terminal); letter-spacing: -.025em; text-decoration: none; }
+.wordmark::before { content: ">_" / ""; display: grid; place-items: center; width: 2rem; height: 2rem; padding-bottom: .15rem; border: 1px solid var(--selection-border); border-radius: var(--radius); background: var(--selection); color: var(--primary); font-size: .95rem; }
