@@ -1848,7 +1848,7 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
         let mut lines = Vec::new();
         for item in view.events.iter().filter(|item| match task {
             Some(task) => {
-                item.message.message == task
+                (item.message.role == Some("task") && item.message.message == task)
                     || (item.message.role == Some("task_update")
                         && item.message.in_reply_to.as_deref() == Some(task))
             }

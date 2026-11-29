@@ -50,9 +50,10 @@ fn channel_tasks_open_a_thread_in_the_message_pane() {
     result.message.role = Some("task_update");
     result.message.message = hex::encode([7; 32]);
     result.message.in_reply_to = Some(task);
+    let mut other = event(2, "Other channel message");
+    other.message.message = hex::encode([8; 32]);
     let mut view = ConversationView::default();
-    view.events
-        .extend([root, event(2, "Other channel message"), result]);
+    view.events.extend([root, other, result]);
     app.views.insert((CHANNEL, None), view);
     app.detail = true;
     let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
