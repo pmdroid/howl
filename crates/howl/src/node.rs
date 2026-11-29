@@ -1432,9 +1432,8 @@ mod integration_tests {
             .is_err()
         );
 
-        let mut rules = crate::delivery::ChannelReplies {
+        let rules = crate::delivery::ChannelReplies {
             mention: "codex".into(),
-            broadcast: false,
         };
         let ask = worker.next_channel_turn(public, &rules).unwrap().unwrap();
         assert_eq!(ask.text, "a channel question");
@@ -1474,8 +1473,28 @@ mod integration_tests {
             matches!(&events.last().unwrap().message.body, Body::AgentReply(reply) if reply.text == "public answer")
         );
 
-        rules.broadcast = true;
-        for body in [":ask @other a different agent", "@codex here's a broadcast"] {
+        let recent = sender
+            .public_channel_messages(thread.channel, thread.epoch, None)
+            .unwrap();
+        assert!(
+            matches!(&recent[0].body, Body::AgentReply(reply) if reply.text == "public answer" && reply.in_reply_to == ask.message)
+        );
+        assert!(
+            recent.iter().all(
+                |event| !matches!(&event.body, Body::Chat(text) if text == "private question")
+            )
+        );
+        assert!(
+            sender
+                .public_channel_messages(thread.channel, thread.epoch + 1, None)
+                .unwrap()
+                .is_empty()
+        );
+        for body in [
+            "another plain post",
+            ":ask @other please tell @codex",
+            "Can @codex, please check this?",
+        ] {
             queue_frame(
                 &client,
                 &human,
@@ -1508,16 +1527,17 @@ mod integration_tests {
             .unwrap();
         }
         let post = worker.next_channel_turn(public, &rules).unwrap().unwrap();
-        assert_eq!(post.text, "@codex here's a broadcast");
-        assert!(post.source == crate::delivery::OngoingSource::BroadcastMessage);
-        worker.finish_ongoing(post.id, "", true).unwrap();
-        assert!(worker.pending_ongoing(public.scope).unwrap().is_none());
-        let history = worker
-            .ongoing_history(public.scope, i64::MAX, None)
+        assert_eq!(post.text, "Can @codex, please check this?");
+        assert!(post.source == crate::delivery::OngoingSource::ChannelMessage);
+        let recent = worker
+            .public_channel_messages(thread.channel, thread.epoch, Some(post.message))
             .unwrap();
-        let declined = history.last().unwrap();
-        assert_eq!(declined.input, post.text);
-        assert_eq!(declined.reply.as_deref(), Some(""));
+        assert!(
+            recent.iter().any(
+                |event| matches!(&event.body, Body::Chat(text) if text == "another plain post")
+            )
+        );
+        assert!(!recent.iter().any(|event| event.message == post.message));
         assert!(worker.next_channel_turn(public, &rules).unwrap().is_none());
         assert!(
             worker

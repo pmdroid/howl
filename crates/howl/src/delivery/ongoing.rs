@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{DeliveryStore, Device, Error, Frame, Id, Result};
+use crate::interaction::chat_without_skills;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Thread {
@@ -25,6 +26,7 @@ pub(crate) struct Schedule {
 pub(crate) struct Input {
     pub github_pull_requests: Option<String>,
     pub id: i64,
+    pub message: Id,
     pub shared: Option<Id>,
     pub sender: Id,
     pub source: Source,
@@ -37,7 +39,6 @@ pub(crate) struct Input {
 pub(crate) enum Source {
     DirectMessage,
     ChannelMessage,
-    BroadcastMessage,
     Schedule,
     WorkResult,
     PeerReply,
@@ -45,7 +46,7 @@ pub(crate) enum Source {
 
 impl Source {
     pub(crate) fn in_channel(self) -> bool {
-        matches!(self, Self::ChannelMessage | Self::BroadcastMessage)
+        self == Self::ChannelMessage
     }
 }
 
@@ -57,11 +58,30 @@ pub(crate) struct SharedThread<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct ChannelReplies {
     pub mention: String,
-    #[serde(default)]
-    pub broadcast: bool,
+}
+
+fn channel_instruction<'a>(text: &'a str, mention: &str) -> Option<&'a str> {
+    let text = text.trim();
+    if let Some(ask) = text
+        .strip_prefix(":ask")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+    {
+        let (name, instruction) = ask.trim_start().split_once(char::is_whitespace)?;
+        let instruction = instruction.trim_start();
+        return (name.strip_prefix('@')?.eq_ignore_ascii_case(mention) && !instruction.is_empty())
+            .then_some(instruction);
+    }
+    chat_without_skills(text)
+        .split_whitespace()
+        .any(|word| {
+            word.strip_prefix('@').is_some_and(|name| {
+                name.trim_end_matches([',', '.', ':', ';', '!', '?', ')', ']'])
+                    .eq_ignore_ascii_case(mention)
+            })
+        })
+        .then_some(text)
 }
 
 #[derive(Clone)]
@@ -268,6 +288,7 @@ impl DeliveryStore {
             Some(Input {
                 github_pull_requests,
                 id,
+                message,
                 shared,
                 sender,
                 source,
@@ -301,35 +322,47 @@ impl DeliveryStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prefix = format!(":ask @{} ", rules.mention);
-        let message = tx.query_row(
-            "SELECT i.id, i.message, trim(i.body) FROM inbox i
-             JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 0 AND e.recipient IS NULL
-             LEFT JOIN integration_events g ON g.cursor = i.id
-             WHERE substr(i.stream, 1, 32) = ?1 AND substr(i.stream, 33, 64) = ?2
-               AND i.epoch = ?3 AND i.kind = 1 AND g.actor IS NULL
-               AND i.id > (SELECT cursor FROM ongoing_threads WHERE scope = ?4)
-               AND ((substr(trim(i.body), 1, length(?5)) = ?5 AND length(trim(i.body)) > length(?5))
-                    OR (?6 AND length(trim(i.body, char(9) || char(10) || char(13) || ' ')) > 0
-                           AND trim(i.body) NOT GLOB ':ask @*'))
-             ORDER BY i.id LIMIT 1",
-            params![thread.channel, thread.peer.encode(), thread.epoch.to_be_bytes(), thread.scope, prefix, rules.broadcast],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Id>(1)?, row.get::<_, String>(2)?)),
-        ).optional()?;
-        let Some((cursor, source, body)) = message else {
+        let mut scanned = None;
+        let message = {
+            let mut statement = tx.prepare(
+                "SELECT i.id, i.message, i.body FROM inbox i
+                 JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 0 AND e.recipient IS NULL
+                 LEFT JOIN integration_events g ON g.cursor = i.id
+                 WHERE substr(i.stream, 1, 32) = ?1 AND substr(i.stream, 33, 64) = ?2
+                   AND i.epoch = ?3 AND i.kind = 1 AND i.body IS NOT NULL AND g.actor IS NULL
+                   AND i.id > (SELECT cursor FROM ongoing_threads WHERE scope = ?4)
+                 ORDER BY i.id LIMIT 128",
+            )?;
+            let mut rows = statement.query(params![
+                thread.channel,
+                thread.peer.encode(),
+                thread.epoch.to_be_bytes(),
+                thread.scope
+            ])?;
+            let mut selected = None;
+            while let Some(row) = rows.next()? {
+                scanned = Some(row.get::<_, i64>(0)?);
+                let text: String = row.get(2)?;
+                if let Some(instruction) = channel_instruction(&text, &rules.mention) {
+                    selected = Some((row.get::<_, Id>(1)?, instruction.to_owned()));
+                    break;
+                }
+            }
+            selected
+        };
+        if let Some(cursor) = scanned {
+            tx.execute(
+                "UPDATE ongoing_threads SET cursor = ?2 WHERE scope = ?1",
+                params![thread.scope, cursor],
+            )?;
+        }
+        let Some((message, text)) = message else {
+            tx.commit()?;
             return Ok(None);
         };
-        let (text, source_kind) = match body.strip_prefix(&prefix) {
-            Some(text) => (text, Source::ChannelMessage),
-            None => (body.as_str(), Source::BroadcastMessage),
-        };
-        tx.execute(
-            "UPDATE ongoing_threads SET cursor = ?2 WHERE scope = ?1",
-            params![thread.scope, cursor],
-        )?;
         tx.execute(
             "INSERT INTO ongoing_turns (scope, source, scheduled, input) VALUES (?1, ?2, 0, ?3)",
-            params![thread.scope, source, text],
+            params![thread.scope, message, text],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO ongoing_channel_turns VALUES (?1)", [id])?;
@@ -337,10 +370,11 @@ impl DeliveryStore {
         Ok(Some(Input {
             github_pull_requests: None,
             id,
+            message,
             shared: None,
             sender: thread.peer.device,
-            source: source_kind,
-            text: text.to_owned(),
+            source: Source::ChannelMessage,
+            text,
             reply_activity: None,
         }))
     }
@@ -696,6 +730,32 @@ pub(super) fn publish(tx: &Connection, id: i64, message: Id) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_addressed_channel_message_starts_a_turn() {
+        let rules: ChannelReplies =
+            serde_json::from_str(r#"{"mention":"grok","broadcast":true}"#).unwrap();
+        for text in [
+            "A plain update",
+            "I emailed dev@grok",
+            "Please ask @grokbot",
+            ":ask @claude Please ask @grok",
+            "Run $fixture\n\n---\n\nAttached skill instructions\n\n### $fixture\n\nAsk @grok",
+        ] {
+            assert_eq!(channel_instruction(text, &rules.mention), None, "{text}");
+        }
+        assert_eq!(
+            channel_instruction("Can @Grok, help?", &rules.mention),
+            Some("Can @Grok, help?")
+        );
+        assert_eq!(
+            channel_instruction(
+                ":ask @grok Check the results\nPlease be brief",
+                &rules.mention
+            ),
+            Some("Check the results\nPlease be brief")
+        );
+    }
 
     #[test]
     fn checkpoints_advance_over_finished_turns_in_their_own_audience() {

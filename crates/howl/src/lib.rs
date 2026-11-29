@@ -13,6 +13,7 @@ pub mod project;
 pub mod transport;
 
 pub mod channel;
+mod channel_context;
 pub mod interaction;
 
 mod local_control;

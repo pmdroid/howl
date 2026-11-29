@@ -34,7 +34,10 @@ use tokio::{
 
 use crate::{
     delivery::DeliveryStatus,
-    interaction::{ChannelSummary, Event, EventPage, LocalDevice, LocalInteraction, Message, Wake},
+    interaction::{
+        ChannelSummary, Event, EventPage, LocalDevice, LocalInteraction, Message, Wake,
+        chat_without_skills,
+    },
     node, peer_names,
     project::{self, Project},
 };
@@ -1846,7 +1849,7 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
             let body = chat_body(event);
             let mut text = chat_text(
                 if message.role.is_none() {
-                    skills::preview(body)
+                    chat_without_skills(body)
                 } else {
                     body
                 },
