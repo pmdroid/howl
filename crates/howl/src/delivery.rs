@@ -113,6 +113,7 @@ pub enum Payload<'a> {
     Chat(&'a str),
     Wake { target: Id, text: &'a str },
     CancelWake { wake: Id },
+    ReplyActivity { in_reply_to: Id },
     AgentReply(AgentReply<&'a str>),
 }
 
@@ -689,6 +690,24 @@ impl DeliveryStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let activity = [howl_envelope::Intent::ReplyActivity as u8];
+        tx.execute(
+            "DELETE FROM recipients WHERE envelope IN (
+                 SELECT id FROM outbox WHERE expires <> X'0000000000000000' AND expires <= ?1
+                     AND substr(frame, 2, 1) = ?2
+             )",
+            params![now.to_be_bytes(), activity],
+        )?;
+        tx.execute(
+            "DELETE FROM outbox WHERE expires <> X'0000000000000000' AND expires <= ?1
+                 AND substr(frame, 2, 1) = ?2",
+            params![now.to_be_bytes(), activity],
+        )?;
+        tx.execute(
+            "DELETE FROM inbox WHERE kind = 6 AND expires <= ?1
+                 AND NOT EXISTS (SELECT 1 FROM conflicts WHERE inbox_id = inbox.id)",
+            [now.to_be_bytes()],
+        )?;
         let due = {
             let mut statement = tx.prepare(
                 "SELECT o.id, r.device, o.frame, r.attempt, p.address FROM recipients r
@@ -876,6 +895,16 @@ impl DeliveryStore {
                 (kind, Some(target), text, None)
             }
             Payload::CancelWake { wake } if frame.expires_at == 0 => (5, Some(wake), "", None),
+            Payload::ReplyActivity { in_reply_to }
+                if integration.is_none()
+                    && matches!(time, AdmissionTime::Known(now) if now < frame.expires_at)
+                    && matches!(
+                        frame.expires_at.checked_sub(frame.created_at),
+                        Some(1..=howl_envelope::REPLY_ACTIVITY_TTL)
+                    ) =>
+            {
+                (6, Some(in_reply_to), "", None)
+            }
             Payload::AgentReply(reply)
                 if frame.expires_at == 0
                     && !reply.text.is_empty()
@@ -978,11 +1007,13 @@ impl DeliveryStore {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     stream, frame.message, sequence, frame.epoch.to_be_bytes(), now.to_be_bytes(),
-                    frame.expires_at.to_be_bytes(), digest, bytes, kind, target, body,
+                    frame.expires_at.to_be_bytes(), digest, bytes, kind, target, (kind != 6).then_some(body),
                 ],
             )?;
             let cursor = tx.last_insert_rowid();
-            messages::record_inbound_recipient(&tx, cursor, bytes, self.local)?;
+            if kind != 6 {
+                messages::record_inbound_recipient(&tx, cursor, bytes, self.local)?;
+            }
             if let Some(integration) = integration {
                 messages::record_integration(&tx, cursor, integration)?;
             }

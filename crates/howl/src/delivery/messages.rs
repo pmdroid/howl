@@ -179,6 +179,35 @@ impl DeliveryStore {
         })
     }
 
+    pub(crate) fn reply_activity_until(
+        &self,
+        channel: Id,
+        peer: Device,
+        now: u64,
+    ) -> Result<Option<u64>> {
+        let sender = [channel, peer.account, peer.device];
+        let local = [channel, self.local.account, self.local.device];
+        let expires = self.connection.query_row(
+            "SELECT MAX(activity.expires) FROM inbox activity
+                JOIN channels c ON c.channel = ?1 AND c.epoch = activity.epoch
+                WHERE activity.kind = 6 AND substr(activity.stream, 1, 96) = ?2
+                  AND activity.expires > ?3
+                  AND EXISTS (
+                      SELECT 1 FROM inbox sent JOIN channel_event_addresses e ON e.cursor = sent.id
+                      WHERE sent.message = activity.target AND sent.kind = 1 AND sent.epoch = activity.epoch
+                        AND substr(sent.stream, 1, 96) = ?4 AND e.outbound = 1 AND e.recipient = ?5
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_replies a JOIN inbox reply ON reply.id = a.cursor
+                      WHERE a.in_reply_to = activity.target AND reply.epoch = activity.epoch
+                        AND substr(reply.stream, 1, 96) = ?2
+                  )",
+            params![channel, sender.as_flattened(), now.to_be_bytes(), local.as_flattened(), peer.encode()],
+            |row| row.get::<_, Option<[u8; 8]>>(0),
+        )?;
+        Ok(expires.map(u64::from_be_bytes))
+    }
+
     pub fn channel_message(
         &self,
         channel: Id,
@@ -210,7 +239,7 @@ pub(super) fn record_outbound(
         Body::Chat(text) => (1, None, *text),
         Body::AgentReply(reply) => (3, None, reply.text),
         Body::Wake { session, text } => (4, Some(session), *text),
-        Body::CancelWake { .. } => return Err(Error::InvalidFrame),
+        Body::CancelWake { .. } | Body::ReplyActivity { .. } => return Err(Error::InvalidFrame),
     };
     connection.execute(
         "INSERT INTO inbox (stream, message, sequence, epoch, received, expires, digest, kind, target, body)

@@ -1,6 +1,6 @@
 use crate::{
     AgentReply, AgentRole, Body, DeviceAddress, Error, Id, Intent, MAX_FRAME_SIZE, MAX_RECIPIENTS,
-    Metadata, Recipient, Routing, TAG_SIZE, WRAP_SIZE, key_id,
+    Metadata, REPLY_ACTIVITY_TTL, Recipient, Routing, TAG_SIZE, WRAP_SIZE, key_id,
 };
 use zeroize::Zeroizing;
 
@@ -25,6 +25,14 @@ pub fn validate_routing(routing: Routing, intent: Intent) -> Result<(), Error> {
             if matches!(
                 routing.expires_at.checked_sub(routing.created_at),
                 Some(1..=300)
+            ) =>
+        {
+            Ok(())
+        }
+        Intent::ReplyActivity
+            if matches!(
+                routing.expires_at.checked_sub(routing.created_at),
+                Some(1..=REPLY_ACTIVITY_TTL)
             ) =>
         {
             Ok(())
@@ -77,6 +85,10 @@ pub fn pad(body: Body<&str>, integration: Option<Id>) -> Result<Zeroizing<Vec<u8
             bytes.extend_from_slice(&wake);
             ""
         }
+        Body::ReplyActivity { in_reply_to } => {
+            bytes.extend_from_slice(&in_reply_to);
+            ""
+        }
         Body::AgentReply(reply) if !reply.text.is_empty() => {
             bytes.extend_from_slice(&reply.agent);
             bytes.push(reply.role as u8);
@@ -127,6 +139,13 @@ pub fn unpad(intent: Intent, plaintext: &[u8]) -> Result<(Body<String>, Option<I
                 return Err(Error::Encoding);
             }
             Body::CancelWake { wake }
+        }
+        Intent::ReplyActivity => {
+            let in_reply_to = take(&mut logical)?;
+            if !logical.is_empty() {
+                return Err(Error::Encoding);
+            }
+            Body::ReplyActivity { in_reply_to }
         }
         Intent::AgentReply => {
             let agent = take(&mut logical)?;
@@ -204,6 +223,7 @@ pub fn parse(frame: &[u8]) -> Result<Decoded<'_>, Error> {
         [WIRE_VERSION, 4] => Intent::IntegrationChat,
         [WIRE_VERSION, 5] => Intent::IntegrationWake,
         [WIRE_VERSION, 6] => Intent::CancelWake,
+        [WIRE_VERSION, 7] => Intent::ReplyActivity,
         _ => return Err(Error::Encoding),
     };
     let channel = take(&mut bytes)?;
@@ -225,7 +245,7 @@ pub fn parse(frame: &[u8]) -> Result<Decoded<'_>, Error> {
     let (commitment, tail) = bytes.split_first_chunk().ok_or(Error::Encoding)?;
     bytes = tail;
     let count = usize::from(u16::from_be_bytes(take(&mut bytes)?));
-    if count == 0 || count > MAX_RECIPIENTS {
+    if count == 0 || count > MAX_RECIPIENTS || (intent == Intent::ReplyActivity && count != 1) {
         return Err(Error::Encoding);
     }
     let (recipients, tail) = bytes

@@ -444,6 +444,7 @@ pub fn read(state: &Path, id: Id) -> io::Result<()> {
                 item.received_at,
             ),
             Body::CancelWake { wake } => println!("wake-cancel {sender} {}", hex::encode(wake)),
+            Body::ReplyActivity { .. } => {}
         }
     }
     Ok(())
@@ -745,6 +746,32 @@ pub(crate) fn queue_ongoing_reply(
     )
 }
 
+pub(crate) fn queue_reply_activity(
+    state: &Path,
+    identity: &LocalIdentity,
+    thread: crate::delivery::OngoingThread,
+    route: &str,
+    in_reply_to: Id,
+) -> io::Result<()> {
+    let local = identity.certificate();
+    let mut delivery = open_delivery(state, &StateDirectory::open(state)?, &local)?;
+    queue_frame(
+        state,
+        identity,
+        &mut delivery,
+        Destination {
+            channel: thread.channel,
+            peer: Some(thread.peer.device),
+            route: parse_route(route.as_bytes())?,
+            integration: None,
+        },
+        Body::ReplyActivity { in_reply_to },
+        howl_envelope::REPLY_ACTIVITY_TTL as u16,
+        None,
+    )?;
+    Ok(())
+}
+
 fn queue_frame(
     state: &Path,
     identity: &LocalIdentity,
@@ -764,7 +791,7 @@ fn queue_frame(
     let local = identity.certificate();
     let permission = match &body {
         Body::Wake { .. } | Body::CancelWake { .. } => ChannelPermission::Wake,
-        Body::Chat(_) | Body::AgentReply(_) => ChannelPermission::Send,
+        Body::Chat(_) | Body::AgentReply(_) | Body::ReplyActivity { .. } => ChannelPermission::Send,
     };
     if !roster.allows(local.device_id(), permission) {
         return Err(forbidden(
@@ -887,7 +914,8 @@ fn queue_frame(
             return Ok(format!("queued {}", hex::encode(message)));
         }
         None => {
-            let visible = (!matches!(&body, Body::CancelWake { .. })).then_some(body);
+            let visible = (!matches!(&body, Body::CancelWake { .. } | Body::ReplyActivity { .. }))
+                .then_some(body);
             delivery.enqueue_routed_message(outbound, &sealed, target, &route, now, visible)
         }
     }
@@ -1062,6 +1090,9 @@ pub(crate) fn accept_envelope(
         }
     };
     let mailbox = matches!(source, EnvelopeSource::Mailbox);
+    if mailbox && unverified.intent == howl_envelope::Intent::ReplyActivity {
+        return Err(invalid("reply activity is live only"));
+    }
     let roster = Channel::load(state, identity, &unverified.routing.channel)?;
     let wake = unverified.intent.is_wake();
     let permission = if unverified.intent.requires_wake_permission() {
@@ -1131,6 +1162,9 @@ pub(crate) fn accept_envelope(
             text,
         },
         Body::CancelWake { wake } => Payload::CancelWake { wake: *wake },
+        Body::ReplyActivity { in_reply_to } => Payload::ReplyActivity {
+            in_reply_to: *in_reply_to,
+        },
         Body::AgentReply(reply) => Payload::AgentReply(AgentReply {
             agent: reply.agent,
             role: reply.role,
@@ -1298,6 +1332,178 @@ mod integration_tests {
     use howl_envelope::{AgentRole, Intent};
 
     use super::*;
+
+    #[test]
+    fn reply_activity_crosses_the_mesh_without_entering_chat_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = temp.path().join("client");
+        let agent = temp.path().join("agent");
+        let human = LocalIdentity::load_or_create(&client).unwrap();
+        let responder = LocalIdentity::load_or_create(&agent).unwrap();
+        let human_cert = human.certificate();
+        let responder_cert = responder.certificate();
+        PeerTrust::open(&client)
+            .unwrap()
+            .pin(&responder_cert, &responder_cert.fingerprint())
+            .unwrap();
+        PeerTrust::open(&agent)
+            .unwrap()
+            .pin(&human_cert, &human_cert.fingerprint())
+            .unwrap();
+        let channel = Channel::create(&client, &human, &[*responder_cert.device_id()]).unwrap();
+        Channel::join(&agent, &responder, channel.manifest()).unwrap();
+        let thread = crate::delivery::OngoingThread {
+            scope: [12; 32],
+            channel: *channel.id(),
+            peer: device_for(&agent, &human_cert).unwrap(),
+            epoch: channel.epoch(),
+            origin: None,
+        };
+        let mut human_store = run_delivery(&client).unwrap();
+        let mut agent_store = run_delivery(&agent).unwrap();
+        let peer = device_for(&client, &responder_cert).unwrap();
+        agent_store.prepare_thread(thread).unwrap();
+        let now = unix_time().unwrap();
+        queue_frame(
+            &client,
+            &human,
+            &mut human_store,
+            Destination {
+                channel: thread.channel,
+                peer: Some(peer.device),
+                route: None,
+                integration: None,
+            },
+            Body::Chat("hello"),
+            0,
+            None,
+        )
+        .unwrap();
+        let prompt = human_store
+            .claim_due(Some(thread.channel), now + 1, 4)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let prompt_metadata = howl_envelope::inspect_unverified(&prompt.frame).unwrap();
+        accept_envelope(
+            &agent,
+            &responder,
+            &mut agent_store,
+            &prompt.frame,
+            prompt_metadata,
+            EnvelopeSource::Peer(&human_cert),
+        )
+        .unwrap();
+        let input = agent_store
+            .next_ongoing(thread, &[], "[]", false, None, now as i64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.reply_activity, Some(prompt_metadata.message_id));
+
+        for request in [[99; 32], prompt_metadata.message_id] {
+            queue_reply_activity(&agent, &responder, thread, "-", request).unwrap();
+        }
+        let mut frames = agent_store
+            .claim_due(Some(thread.channel), now + 1, 4)
+            .unwrap()
+            .into_iter();
+        let unrelated = frames.next().unwrap();
+        let unrelated_meta = howl_envelope::inspect_unverified(&unrelated.frame).unwrap();
+        accept_envelope(
+            &client,
+            &human,
+            &mut human_store,
+            &unrelated.frame,
+            unrelated_meta,
+            EnvelopeSource::Peer(&responder_cert),
+        )
+        .unwrap();
+        assert_eq!(
+            human_store
+                .reply_activity_until(thread.channel, peer, now)
+                .unwrap(),
+            None
+        );
+        let activity = frames.next().unwrap();
+        let metadata = howl_envelope::inspect_unverified(&activity.frame).unwrap();
+        assert_eq!(metadata.intent, Intent::ReplyActivity);
+        assert!(
+            accept_envelope(
+                &client,
+                &human,
+                &mut human_store,
+                &activity.frame,
+                metadata,
+                EnvelopeSource::Mailbox
+            )
+            .is_err()
+        );
+        accept_envelope(
+            &client,
+            &human,
+            &mut human_store,
+            &activity.frame,
+            metadata,
+            EnvelopeSource::Peer(&responder_cert),
+        )
+        .unwrap();
+        assert_eq!(
+            human_store
+                .reply_activity_until(thread.channel, peer, now)
+                .unwrap(),
+            Some(metadata.routing.expires_at)
+        );
+        assert_eq!(
+            human_store
+                .reply_activity_until(thread.channel, peer, metadata.routing.expires_at)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            human_store
+                .channel_events(thread.channel, 0, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        agent_store
+            .finish_ongoing(input.id, "hello back", true)
+            .unwrap();
+        let reply = agent_store.pending_ongoing(thread.scope).unwrap().unwrap();
+        queue_ongoing_reply(&agent, &responder, &mut agent_store, thread, "-", &reply).unwrap();
+        let (reply, reply_metadata) = agent_store
+            .claim_due(Some(thread.channel), now + 2, 4)
+            .unwrap()
+            .into_iter()
+            .find_map(|frame| {
+                let metadata = howl_envelope::inspect_unverified(&frame.frame).ok()?;
+                (metadata.intent == Intent::AgentReply).then_some((frame, metadata))
+            })
+            .unwrap();
+        accept_envelope(
+            &client,
+            &human,
+            &mut human_store,
+            &reply.frame,
+            reply_metadata,
+            EnvelopeSource::Peer(&responder_cert),
+        )
+        .unwrap();
+        assert_eq!(
+            human_store
+                .reply_activity_until(thread.channel, peer, now)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            human_store
+                .channel_events(thread.channel, 0, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn integration_channel_post_uses_one_envelope_for_the_signed_roster() {

@@ -90,6 +90,7 @@ impl From<ChannelMessage> for Message {
                 message.in_reply_to = Some(hex::encode(wake));
                 String::new()
             }
+            Body::ReplyActivity { .. } => String::new(),
         };
         message
     }
@@ -110,6 +111,8 @@ pub(crate) struct EventPage {
     pub cursor: u64,
     pub gap: bool,
     pub more: bool,
+    #[serde(skip)]
+    pub reply_activity_until: Option<u64>,
 }
 
 impl From<ChannelEvent> for Event {
@@ -306,11 +309,19 @@ impl<'a> LocalInteraction<'a> {
         let page = delivery
             .event_page(channel, direct, after, limit)
             .map_err(io::Error::other)?;
+        let reply_activity_until = if let Some((_, peer)) = direct {
+            delivery
+                .reply_activity_until(channel, peer, node::unix_time()?)
+                .map_err(io::Error::other)?
+        } else {
+            None
+        };
         Ok(EventPage {
             events: page.events.into_iter().map(Event::from).collect(),
             cursor: page.cursor,
             gap: page.gap,
             more: page.more,
+            reply_activity_until,
         })
     }
 

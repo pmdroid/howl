@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 pub const ALPN: &[u8] = b"howl/mesh/1";
 pub const MAX_FRAME_SIZE: usize = 77_112;
 pub const MAX_RECIPIENTS: usize = 64;
+pub const REPLY_ACTIVITY_TTL: u64 = 15;
 
 const PAYLOAD_DOMAIN: &[u8] = b"howl/payload/v1\0";
 const WRAP_DOMAIN: &[u8] = b"howl/wrap/v1\0";
@@ -48,6 +49,7 @@ pub enum Intent {
     IntegrationChat = 4,
     IntegrationWake = 5,
     CancelWake = 6,
+    ReplyActivity = 7,
 }
 
 impl Intent {
@@ -121,6 +123,7 @@ pub enum Body<Text> {
     Chat(Text),
     Wake { session: Id, text: Text },
     CancelWake { wake: Id },
+    ReplyActivity { in_reply_to: Id },
     AgentReply(AgentReply<Text>),
 }
 
@@ -130,6 +133,7 @@ impl<Text> Body<Text> {
             Self::Chat(_) => Intent::Chat,
             Self::Wake { .. } => Intent::Wake,
             Self::CancelWake { .. } => Intent::CancelWake,
+            Self::ReplyActivity { .. } => Intent::ReplyActivity,
             Self::AgentReply(_) => Intent::AgentReply,
         }
     }
@@ -265,7 +269,10 @@ fn seal_envelope(
         (intent, false) => intent,
     };
     wire::validate_routing(routing, intent)?;
-    if recipients.is_empty() || recipients.len() > MAX_RECIPIENTS {
+    if recipients.is_empty()
+        || recipients.len() > MAX_RECIPIENTS
+        || (intent == Intent::ReplyActivity && recipients.len() != 1)
+    {
         return Err(Error::Encoding);
     }
     let mut recipients = recipients.to_vec();
@@ -389,8 +396,8 @@ fn open_envelope(
     {
         return Err(Error::Unauthorized);
     }
-    if enforce_wake_expiry
-        && metadata.intent.is_wake()
+    if (metadata.intent == Intent::ReplyActivity
+        || (enforce_wake_expiry && metadata.intent.is_wake()))
         && (policy.now < routing.created_at.saturating_sub(30) || policy.now >= routing.expires_at)
     {
         return Err(Error::Stale);
