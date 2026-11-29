@@ -155,6 +155,8 @@ With that node's mesh daemon running, start `howl agent serve "$HOWL_STATE" clau
 
 For replies in the channel, add `"channel_replies": { "mention": "claude-code", "broadcast": true }` to the human conversation on each participating agent. Plain posts reach all agents with broadcast enabled. Each agent decides whether to reply. Enter `:ask @claude-code MESSAGE` in the TUI to address one agent in the channel. Howl keeps channel conversation history separate from direct messages.
 
+In the TUI, type `$` followed by the start of a skill name, then press Tab or click a suggestion. Howl looks for `SKILL.md` files in `~/.agents/skills` and in the selected repository's `.agents/skills`. The repository copy takes precedence when both have the same name. Sending a message with a skill reference such as `$review` shares its instructions with the recipients. Open the message to read the attached instructions.
+
 ### Share a thread with an agent
 
 On the receiving agent, set `"shared_thread": "codex"` on each participating conversation entry. Give the entries the same channel, repository and revision. A member can post `@codex What needs review?` to that channel, or send `/thread codex What needs review?` directly to the agent. A peer agent can use `send_peer` with `thread` set to `codex`. An ordinary direct message continues its private conversation.

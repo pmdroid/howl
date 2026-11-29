@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io::{self, IsTerminal},
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
@@ -38,6 +38,9 @@ use crate::{
     node, peer_names,
     project::{self, Project},
 };
+
+mod skills;
+use skills::Skills;
 
 const MAX_EVENTS: usize = 160;
 const MAX_VIEWS: usize = 32;
@@ -128,13 +131,14 @@ struct Catalog {
     device: io::Result<LocalDevice>,
     channels: io::Result<Vec<ChannelSummary>>,
     peer_labels: BTreeMap<String, String>,
+    skills: Skills,
 }
 
 struct ViewUpdate {
     key: Conversation,
     page: io::Result<EventPage>,
     workflows: Option<Vec<WorkflowView>>,
-    project: Option<Option<Project>>,
+    project: Option<(Option<Project>, Skills)>,
 }
 
 struct Update {
@@ -156,6 +160,7 @@ impl RefreshRequest {
             device: local.device(),
             channels: local.channels(),
             peer_labels: peer_names::load(state),
+            skills: Skills::personal(),
         });
         let view = self.conversation.map(|(key @ (channel, peer), cursor)| {
             let page = local.event_page(channel, peer, cursor, 32);
@@ -172,7 +177,7 @@ impl RefreshRequest {
                 key,
                 page,
                 workflows,
-                project: self.catalog.then(|| Project::load(state, channel).ok()),
+                project: self.catalog.then(|| skills::for_channel(state, channel)),
             }
         });
         let delivery = self.delivery.and_then(|key @ (channel, message)| {
@@ -199,6 +204,8 @@ struct App {
     routes: HashMap<Id, String>,
     peer_labels: BTreeMap<String, String>,
     projects: HashMap<Id, Project>,
+    personal_skills: Skills,
+    project_skills: HashMap<Id, Skills>,
     draft: String,
     notice: String,
     device_output: String,
@@ -225,6 +232,8 @@ impl App {
             routes: HashMap::new(),
             peer_labels: BTreeMap::new(),
             projects: HashMap::new(),
+            personal_skills: Skills::default(),
+            project_skills: HashMap::new(),
             draft: String::new(),
             notice: String::new(),
             device_output: String::new(),
@@ -314,11 +323,13 @@ impl App {
             device,
             channels,
             peer_labels,
+            skills,
         }) = update.catalog
         {
             let previous = self.conversation();
             self.device = device.ok();
             self.peer_labels = peer_labels;
+            self.personal_skills = skills;
             match channels {
                 Ok(channels) => {
                     self.channels = channels;
@@ -328,10 +339,14 @@ impl App {
                                 && peer.is_none_or(|peer| entry.peers.contains(&peer))
                         })
                     });
+                    self.project_skills.retain(|channel, _| {
+                        self.channels.iter().any(|entry| entry.id == *channel)
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                     self.channels.clear();
                     self.views.clear();
+                    self.project_skills.clear();
                     if matches!(self.focus, Focus::Channels | Focus::Compose) {
                         self.focus = Focus::Device;
                     }
@@ -366,7 +381,8 @@ impl App {
                 channel.id == key.0 && key.1.is_none_or(|peer| channel.peers.contains(&peer))
             })
         {
-            if let Some(project) = project {
+            if let Some((project, skills)) = project {
+                self.project_skills.insert(key.0, skills);
                 if let Some(project) = project {
                     self.projects.insert(key.0, project);
                 } else {
@@ -571,6 +587,44 @@ impl App {
             .collect()
     }
 
+    fn skill_suggestions(&self) -> Vec<&str> {
+        let Some(prefix) = skills::prefix(&self.draft) else {
+            return Vec::new();
+        };
+        self.personal_skills
+            .names()
+            .chain(
+                self.channel
+                    .and_then(|channel| self.project_skills.get(&channel))
+                    .into_iter()
+                    .flat_map(Skills::names),
+            )
+            .filter(|name| name.starts_with(prefix))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn complete_skill(&mut self, index: usize) -> bool {
+        if self.pending || self.focus != Focus::Compose {
+            return false;
+        }
+        let Some(name) = self
+            .skill_suggestions()
+            .get(index)
+            .map(|name| name.to_string())
+        else {
+            return false;
+        };
+        let start = self.draft.len() - skills::prefix(&self.draft).unwrap_or_default().len();
+        if start + name.len() + 1 <= node::CHAT_LIMIT {
+            self.draft.truncate(start);
+            self.draft.push_str(&name);
+            self.draft.push(' ');
+        }
+        true
+    }
+
     fn recipient(&self, prefix: &str) -> io::Result<Option<Conversation>> {
         if matches!(prefix, "@reviewer" | "@architect") || !prefix.starts_with(['@', '#']) {
             return Ok(None);
@@ -597,6 +651,9 @@ impl App {
     fn complete(&mut self) -> bool {
         if self.pending || self.focus != Focus::Compose {
             return false;
+        }
+        if self.complete_skill(0) {
+            return true;
         }
         if let Some((name, _)) = self.suggestions().first() {
             match self.recipient(name) {
@@ -902,6 +959,7 @@ impl App {
                     }
                     Outcome::Notice(notice) => self.notice = notice.into(),
                     Outcome::Project(channel, project) => {
+                        self.project_skills.remove(&channel);
                         if let Some(project) = project {
                             self.notice = format!(
                                 "Selected {} at {}",
@@ -930,7 +988,25 @@ impl App {
 }
 
 impl Action {
-    async fn execute(self, state: PathBuf) -> io::Result<Outcome> {
+    async fn execute(mut self, state: PathBuf) -> io::Result<Outcome> {
+        let message = match &mut self {
+            Self::Post { channel, text } | Self::Direct { channel, text, .. } => {
+                Some((*channel, text, node::CHAT_LIMIT))
+            }
+            Self::Wake { channel, text, .. } => Some((*channel, text, node::WAKE_LIMIT)),
+            _ => None,
+        };
+        if let Some((channel, text, limit)) = message
+            && text.contains('$')
+        {
+            let directory = state.clone();
+            let input = std::mem::take(text);
+            *text = tokio::task::spawn_blocking(move || {
+                skills::attach(&directory, channel, input, limit)
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
         let local = LocalInteraction::new(&state);
         let (channel, receipt) = match self {
             Self::Post { channel, text } => (channel, local.post(channel, &text).await?),
@@ -1283,6 +1359,7 @@ enum Hit {
     Row(Focus, usize),
     Tab(Focus),
     Recipient(Conversation),
+    Skill(usize),
     Send,
     Repo,
     Confirm,
@@ -1333,6 +1410,9 @@ fn mouse(app: &mut App, hits: &HitMap, event: MouseEvent) -> InputOutcome {
                     app.set_focus(Focus::Compose);
                 }
                 Some(Hit::Recipient(destination)) => app.complete_recipient(destination),
+                Some(Hit::Skill(index)) => {
+                    app.complete_skill(index);
+                }
                 Some(Hit::Send) => {
                     app.set_focus(Focus::Compose);
                     return submit(app);
@@ -1367,7 +1447,9 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
     );
     let status = status_text(app);
     let suggestions = app.suggestions();
-    let show_suggestions = app.focus == Focus::Compose && !suggestions.is_empty();
+    let skills = app.skill_suggestions();
+    let show_suggestions =
+        app.focus == Focus::Compose && (!suggestions.is_empty() || !skills.is_empty());
     let [header, body, status_area, recipient_row, compose, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -1434,10 +1516,12 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
     );
     if show_suggestions {
         let mut row = recipient_row;
-        frame.render_widget(
-            Paragraph::new("Tab to choose  ").style(Style::new().fg(MUTED)),
-            row,
-        );
+        let hint = if skills.is_empty() {
+            "Tab to choose"
+        } else {
+            "Tab to attach"
+        };
+        frame.render_widget(Paragraph::new(hint).style(Style::new().fg(MUTED)), row);
         let label_width = 15.min(row.width);
         row.x = row.x.saturating_add(label_width);
         row.width -= label_width;
@@ -1459,6 +1543,16 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
                 &mut row,
                 &label,
                 Hit::Recipient(*destination),
+                false,
+            );
+        }
+        for (index, name) in skills.iter().take(5).enumerate() {
+            button(
+                frame,
+                &mut hits,
+                &mut row,
+                &format!("${name}"),
+                Hit::Skill(index),
                 false,
             );
         }
@@ -1485,8 +1579,10 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
         "Working…".into()
     } else if app.draft.is_empty() {
         match app.conversation() {
-            Some((_, None)) => "Channel chat · :ask @name to address one agent".into(),
-            Some((_, Some(_))) => "Type a direct message · Enter to send".into(),
+            Some((_, None)) => {
+                "Channel chat · :ask @name to address one agent · $ for skills".into()
+            }
+            Some((_, Some(_))) => "Direct message · $ for skills".into(),
             None => "Join a channel to start chatting".into(),
         }
     } else {
@@ -1740,8 +1836,13 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
         if inner.height == 1 {
             ListItem::new(chat_author(app, message))
         } else {
+            let body = chat_body(event);
             let mut text = chat_text(
-                chat_body(event),
+                if message.role.is_none() {
+                    skills::preview(body)
+                } else {
+                    body
+                },
                 inner.width.into(),
                 (inner.height - 1).into(),
             );
