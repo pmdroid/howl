@@ -10,13 +10,19 @@ const boundKey = "howl.deviceLinkStarted";
 let linkSecret;
 let linkBound = false;
 
+function showTeamForm(show) {
+  element("join-paths").hidden = show;
+  element("join-team-form").hidden = !show;
+  if (!show) element("join-code").value = "";
+}
+
 function clearLink() {
   sessionStorage.removeItem(secretKey);
   sessionStorage.removeItem(boundKey);
   sessionStorage.removeItem(resumeKey);
   linkSecret = null;
   linkBound = false;
-  element("join-code").value = "";
+  showTeamForm(false);
 }
 
 function finishLink(message, failed = false) {
@@ -61,6 +67,7 @@ function signedOut() {
   element("approved").replaceChildren();
   element("dashboard").hidden = true;
   element("link-choice").hidden = true;
+  showTeamForm(false);
   element("logout").hidden = true;
   element("login").hidden = false;
   element("retry").hidden = true;
@@ -166,17 +173,24 @@ async function linkRequest(action, fields = {}) {
   });
   if (response.status === 401) return null;
   if (response.status === 404 || response.status === 410) {
-    if (fields.invite) throw new Error("This invite is unavailable. Check the code and the GitHub account you signed in with.");
+    if (fields.join === "team") {
+      element("error").textContent = "This invite is unavailable. Check the code and the GitHub account you signed in with.";
+      return null;
+    }
     finishLink("This link has expired or is unavailable to this account. Request a new link on the device.", true);
     return null;
   }
   return response;
 }
 
-async function loadLink(invite = "") {
+async function loadLink(fields = {}) {
   if (!linkSecret) return;
-  const response = await linkRequest("view", invite ? {invite} : {});
+  const response = await linkRequest("view", fields);
   if (!response) return;
+  if (response.status === 409 && fields.join) {
+    element("error").textContent = "This device link could not join that network. Request a fresh link from Howl and try again.";
+    return;
+  }
   if (!response.ok) throw new Error("Could not load this device link. Try again.");
   const view = await response.json();
   element("login").hidden = true;
@@ -190,7 +204,7 @@ async function loadLink(invite = "") {
   sessionStorage.setItem(boundKey, "1");
   linkBound = true;
   element("link-choice").hidden = true;
-  element("join-code").value = "";
+  showTeamForm(false);
   element("dashboard").hidden = false;
   element("empty").hidden = true;
   element("instructions").textContent = view.team
@@ -222,7 +236,7 @@ async function createInvite() {
   }
   const invite = await response.json();
   element("invite-code").value = invite.code;
-  element("invite-help").textContent = "Send this code to @" + invite.github_login + ". They paste it into the device link opened by Howl. The code expires in 24 hours.";
+  element("invite-help").textContent = "Send this code to @" + invite.github_login + ". They open their device link, choose Join a team, and enter the code. It expires in 24 hours.";
   element("invite-result").hidden = false;
 }
 
@@ -284,10 +298,27 @@ element("logout").addEventListener("click", () => run(async () => {
   }
 }));
 element("refresh").addEventListener("click", () => run(refresh));
-element("connect-device").addEventListener("submit", event => {
+element("join-own").addEventListener("click", () => run(() => loadLink({join: "own"})));
+element("join-team").addEventListener("click", () => {
+  element("error").textContent = "";
+  showTeamForm(true);
+  element("join-code").focus();
+});
+element("back-to-join").addEventListener("click", () => {
+  element("error").textContent = "";
+  showTeamForm(false);
+  element("join-team").focus();
+});
+element("join-team-form").addEventListener("submit", event => {
   event.preventDefault();
-  const invite = element("join-code").value.trim();
-  run(() => loadLink(invite));
+  const code = element("join-code");
+  const invite = code.value.trim();
+  if (!invite) {
+    code.value = "";
+    code.reportValidity();
+    return;
+  }
+  run(() => loadLink({join: "team", invite}));
 });
 element("invite-form").addEventListener("submit", event => {
   event.preventDefault();

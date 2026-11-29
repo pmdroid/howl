@@ -23,11 +23,18 @@
       <a class="primary button" href="/login/github">Sign in with GitHub</a>
     </section>
     <section id="link-choice" hidden>
-      <form id="connect-device" class="invite-form">
+      <div id="join-paths" class="actions">
+        <button id="join-own" type="button">Join my network</button>
+        <button id="join-team" type="button">Join a team</button>
+      </div>
+      <form id="join-team-form" class="invite-form" hidden>
         <label for="join-code">Team invite code</label>
-        <input id="join-code" aria-describedby="join-help" autocomplete="off" spellcheck="false" maxlength="64">
-        <p id="join-help">Paste a teammate’s invite code, or leave this field blank to join your own network.</p>
-        <button class="primary">Continue</button>
+        <input id="join-code" aria-describedby="join-help" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <p id="join-help">Enter the code from the team’s network owner.</p>
+        <div class="actions">
+          <button id="back-to-join" type="button">Back</button>
+          <button class="primary" type="submit">Join team</button>
+        </div>
       </form>
     </section>
     <div id="dashboard" hidden>
