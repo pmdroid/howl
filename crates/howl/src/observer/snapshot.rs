@@ -163,6 +163,29 @@ impl Snapshot {
         &self.commit
     }
 
+    pub(crate) fn copy_worktree(&self, parent: &Path) -> io::Result<PathBuf> {
+        let tree = self.directory.path().join("tree");
+        let status = Command::new("/bin/cp")
+            .arg("-R")
+            .arg(tree)
+            .arg(parent)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("could not copy the repository snapshot"));
+        }
+        let worktree = parent.join("tree").canonicalize()?;
+        let status = Command::new("/bin/chmod")
+            .args(["-R", "u+rwX"])
+            .arg(&worktree)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(
+                "could not make the worker checkout writable",
+            ));
+        }
+        Ok(worktree)
+    }
+
     pub(crate) fn archive(&self, destination: &Path) -> io::Result<()> {
         let output = std::fs::File::create_new(destination)?;
         let command = Command::new("/usr/bin/tar")

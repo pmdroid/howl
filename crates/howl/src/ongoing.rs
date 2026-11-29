@@ -1,5 +1,6 @@
 mod context;
 mod github;
+mod host_work;
 mod tokens;
 mod work;
 
@@ -40,6 +41,7 @@ const TURN_LIMIT: Duration = Duration::from_secs(120);
 struct Configuration {
     model: Option<String>,
     context: Option<context::Policy>,
+    work_runner: Option<work::RunnerConfig>,
     conversations: Vec<Conversation>,
 }
 
@@ -188,7 +190,7 @@ struct AgentContext<F> {
     observer: ObserverProvider,
     identity: LocalIdentity,
     profile: Id,
-    microvm: Option<crate::microvm::Profile>,
+    work_runner: Option<work::Runner>,
     sending_peer: Arc<tokio::sync::Mutex<()>>,
     harness: F,
 }
@@ -239,15 +241,15 @@ where
         }
     };
     harness()?;
-    let microvm = conversations
+    let work_runner = conversations
         .iter()
         .any(|(conversation, _)| conversation.work)
-        .then(|| crate::microvm::Profile::load(state))
+        .then(|| work::Runner::load(state, config.work_runner))
         .transpose()?;
     let identity = LocalIdentity::load_or_create(state)?;
     let mut work_policies = Vec::new();
     for (conversation, origin) in &mut conversations {
-        if let Some(guest) = microvm.as_ref().filter(|_| conversation.work) {
+        if let Some(runner) = work_runner.as_ref().filter(|_| conversation.work) {
             let binding = serde_json::to_vec(&(
                 "howl/work-policy/v1",
                 identity.certificate().device_id(),
@@ -258,7 +260,7 @@ where
                 &conversation.repository,
                 &conversation.revision,
                 &conversation.work_control_from,
-                guest,
+                runner,
             ))
             .map_err(io::Error::other)?;
             let policy = Id::from(Sha256::digest(binding));
@@ -277,7 +279,7 @@ where
         observer,
         identity,
         profile,
-        microvm,
+        work_runner,
         sending_peer: Default::default(),
         harness,
     });
