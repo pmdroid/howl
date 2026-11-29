@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "./components/ui/button";
 import { Badge } from "./components/ui/badge";
+import { Input } from "./components/ui/input";
 import { Textarea } from "./components/ui/textarea";
 
 type Api = <T>(action: string, fields?: Record<string, unknown>) => Promise<T>;
@@ -119,15 +120,18 @@ function Composer({ destination, canCreate, reply, send }: { destination: string
   }
   return <form className="chat-compose" onSubmit={submit}>
     {error && <p className="chat-error" role="alert">{error}</p>}
-    <Textarea aria-label={task ? "Task description" : reply ? "Thread reply" : "Message"} placeholder={task ? "Describe the task" : reply ? "Reply to thread" : `Message ${destination}`}
-      rows={3} value={value} disabled={busy} onChange={event => setValue(event.target.value)} onKeyDown={event => {
+    <div className="chat-prompt"><span aria-hidden="true">&gt;</span><Textarea
+      className="min-h-14 rounded-none border-0 bg-transparent px-0 focus-visible:ring-0 disabled:bg-transparent dark:bg-transparent dark:disabled:bg-transparent"
+      aria-label={task ? "Task description" : reply ? "Thread reply" : "Message"} placeholder={task ? "Describe the task" : reply ? "Reply to thread" : `Message ${destination}`}
+      rows={2} value={value} disabled={busy} onChange={event => setValue(event.target.value)} onKeyDown={event => {
         if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
           event.preventDefault();
           event.currentTarget.form?.requestSubmit();
         }
-      }} />
+      }} /></div>
     <div className="chat-compose-actions">
-      {canCreate && <Button type="button" variant="outline" aria-pressed={task} disabled={busy} onClick={() => setTask(!task)}>{task ? "Write a message" : "New task"}</Button>}
+      {canCreate && <Button type="button" variant="outline" className="chat-compose-mode" aria-pressed={task} disabled={busy} onClick={() => setTask(!task)}>{task ? "Write a message" : "New task"}</Button>}
+      <span className="chat-shortcut"><kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for a new line</span>
       <Button type="submit" disabled={busy || !value.trim()}>{busy ? "Sending…" : task ? "Create task" : reply ? "Reply" : "Send"}</Button>
     </div>
   </form>;
@@ -157,7 +161,7 @@ function RenameChannel({ name, save, close }: { name: string; save: (name: strin
   }} onKeyDown={event => { if (event.key === "Escape" && !saving) close(); }}>
     <label>
       Channel name
-      <input autoFocus required spellCheck={false} disabled={saving} value={value} onChange={event => setValue(event.target.value)} />
+      <Input autoFocus required spellCheck={false} disabled={saving} value={value} onChange={event => setValue(event.target.value)} />
     </label>
     <div className="chat-rename-actions">
       <Button type="button" variant="ghost" disabled={saving} onClick={close}>Cancel</Button>
@@ -188,7 +192,7 @@ function CreateChannel({ source, save, close }: { source: InviteSource; save: (n
       setBusy(false);
     }
   }} onKeyDown={event => { if (event.key === "Escape" && !busy) close(); }}>
-    <label>Channel name<input autoFocus required spellCheck={false} placeholder="release-notes" value={name}
+    <label>Channel name<Input autoFocus required spellCheck={false} placeholder="release-notes" value={name}
       disabled={busy} onChange={event => setName(event.target.value)} /></label>
     <fieldset disabled={busy}>
       <legend>Agents and devices</legend>
@@ -319,30 +323,33 @@ export function Chat({ api }: { api: Api }) {
 
   return <main className="chat-shell" data-pane={Boolean(pane) && !creating} data-nav={nav} data-activity={activity && !showTasks}>
     <header className="chat-top">
-      <div className="chat-brand"><Button type="button" variant="outline" className="chat-nav-toggle" aria-expanded={nav} onClick={() => setNav(!nav)}>Menu</Button><a href="/">Howl</a></div>
+      <div className="chat-brand"><Button type="button" variant="outline" className="chat-nav-toggle" aria-expanded={nav} aria-controls="conversations" onClick={() => setNav(!nav)}>Menu</Button><a href="/" className="wordmark">Howl</a></div>
       <a href="/?tools=1" className="chat-tools">Device tools</a>
     </header>
-    <aside className="chat-sidebar" aria-label="Conversations">
-      <Button type="button" variant="ghost" className="chat-nav-item justify-start" aria-current={activity && !showTasks ? "page" : undefined}
-        onClick={() => { setActivity(true); setShowTasks(false); setPeer(undefined); setPane(undefined); setNav(false); setRenaming(false); setCreating(false); stick.current = true; }}>Activity</Button>
-      <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav justify-between" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); setRenaming(false); setCreating(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
-      <div className="chat-channel-heading"><h2>Channels</h2>
-        {inviteSource && <Button ref={createButton} type="button" variant="ghost" size="icon-sm"
-          aria-label="New channel" aria-expanded={creating} title="New channel" onClick={() => { setCreating(!creating); setNav(false); }}>+</Button>}
+    <aside id="conversations" className="chat-sidebar" aria-label="Conversations">
+      <div className="chat-sidebar-scroll">
+        <Button type="button" variant="ghost" className="chat-nav-item justify-start" aria-current={activity && !showTasks ? "page" : undefined}
+          onClick={() => { setActivity(true); setShowTasks(false); setPeer(undefined); setPane(undefined); setNav(false); setRenaming(false); setCreating(false); stick.current = true; }}>Activity</Button>
+        <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav justify-between" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); setRenaming(false); setCreating(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
+        <div className="chat-channel-heading"><h2>Channels</h2>
+          {inviteSource && <Button ref={createButton} type="button" variant="ghost" size="icon-sm"
+            aria-label="New channel" aria-expanded={creating} title="New channel" onClick={() => { setCreating(!creating); setNav(false); }}>+</Button>}
+        </div>
+        <nav aria-label="Channels">{channels.map(item => {
+          const unread = (item.unread ?? 0) > (seen[item.id] ?? 0);
+          return <Button type="button" variant="ghost" className="chat-nav-item chat-channel justify-between" key={item.id}
+            aria-current={item.id === selected?.id ? "page" : undefined} data-unread={unread}
+            aria-label={unread ? `${channelTitle(item.id)}, unread messages` : undefined}
+            onClick={() => select(item.id)} title={channelTitle(item.id)}>
+            <code>{channelTitle(item.id)}</code>
+          </Button>;
+        })}</nav>
+        {Boolean(channel?.peers.length) && <><h2>Direct messages</h2><nav aria-label="Direct messages">
+          {channel?.peers.map(person => <Button type="button" variant="ghost" className="chat-nav-item justify-start" key={person.id} aria-current={!activity && !showTasks && peer?.id === person.id ? "page" : undefined}
+            onClick={() => select(channel.source ?? channel.id, person.id)}><span className="chat-dm-name">{name(person.id)}</span></Button>)}
+        </nav></>}
       </div>
-      <nav aria-label="Channels">{channels.map(item => {
-        const unread = (item.unread ?? 0) > (seen[item.id] ?? 0);
-        return <Button type="button" variant="ghost" className="chat-nav-item chat-channel justify-between" key={item.id}
-          aria-current={item.id === selected?.id ? "page" : undefined} data-unread={unread}
-          aria-label={unread ? `${channelTitle(item.id)}, unread messages` : undefined}
-          onClick={() => select(item.id)} title={channelTitle(item.id)}>
-          <code>{channelTitle(item.id)}</code>
-        </Button>;
-      })}</nav>
-      {Boolean(channel?.peers.length) && <><h2>Direct messages</h2><nav aria-label="Direct messages">
-        {channel?.peers.map(person => <Button type="button" variant="ghost" className="chat-nav-item justify-start" key={person.id} aria-current={!activity && !showTasks && peer?.id === person.id ? "page" : undefined}
-          onClick={() => select(channel.source ?? channel.id, person.id)}>{name(person.id)}</Button>)}
-      </nav></>}
+      {device && <div className="chat-device" title={device}>This device <code>{short(device)}</code></div>}
     </aside>
     {creating && inviteSource ? <section className="chat-main" aria-label="Create channel">
       <header className="chat-heading"><h1>Create channel</h1></header>
@@ -356,7 +363,9 @@ export function Chat({ api }: { api: Api }) {
         setOverviewRevision(version => version + 1);
       }} />
     </section> : <section className="chat-main" aria-label={heading}>
-      <header className="chat-heading"><h1>{heading}</h1>
+      <header className="chat-heading"><div className="chat-heading-group"><h1>{heading}</h1>
+        {activity && !showTasks && channels.length > 0 && <span className="chat-heading-caption">Across {channels.length} {channels.length === 1 ? "channel" : "channels"}</span>}
+      </div>
         {!activity && !showTasks && peer && timeline?.working && <span role="status" className="chat-working">Working</span>}
         {selected && <Button ref={renameButton} type="button" variant="outline" aria-expanded={renaming}
           onClick={() => setRenaming(!renaming)}>Rename</Button>}
@@ -387,10 +396,11 @@ export function Chat({ api }: { api: Api }) {
           {timeline?.error && <p className="chat-error" role="alert">{timeline.error}</p>}
           {timeline?.gap && <p className="chat-empty">Some older messages have expired.</p>}
           {!messages.length && !timeline?.error && <p className="chat-empty">{timeline ? "No messages yet." : "Loading messages…"}</p>}
-          {messages.map(message => <article className="chat-message" data-own={!activity && !message.integration && message.role !== "task_update" && message.sender === device} key={message.cursor}>
-            <header><strong>{author(message)}</strong>{activity && <Button type="button" variant="link" size="xs" className="chat-context" onClick={() => select(message.channel)}>{channelTitle(message.channel)}</Button>}<time>{time(message.time)}</time></header>
+          {messages.map(message => <article className="chat-message" data-agent={message.role === "agent"} data-own={!activity && !message.integration && message.role !== "task_update" && message.sender === device} key={message.cursor}>
+            {activity && <span className="chat-actor" aria-hidden="true">{Array.from(author(message))[0]?.toUpperCase()}</span>}
+            <header><strong>{author(message)}</strong>{activity && <Button type="button" variant="ghost" size="xs" className="chat-context" onClick={() => select(message.channel)}>{channelTitle(message.channel)}</Button>}<time>{time(message.time)}</time></header>
             <Text text={message.text} />
-            <Button type="button" variant="link" className="chat-thread-link" onClick={() => open(message)}>{message.role === "task" || message.role === "task_update" ? "Open task" : "Open thread"}</Button>
+            <Button type="button" variant="ghost" size="xs" className="chat-thread-link px-0" onClick={() => open(message)}>{message.role === "task" || message.role === "task_update" ? "Open task" : "Open thread"}</Button>
           </article>)}
           <div ref={end} />
         </div>
@@ -407,7 +417,9 @@ export function Chat({ api }: { api: Api }) {
       </>}
     </section>}
     {!creating && pane && <aside className="chat-pane" aria-label={pane.kind === "task" ? "Task thread" : "Message thread"}>
-      <header><h2>{pane.kind === "task" ? "Task thread" : "Thread"}</h2><Button type="button" variant="outline" onClick={() => setPane(undefined)}>Close</Button></header>
+      <header><div className="chat-heading-group"><h2>{pane.kind === "task" ? "Task thread" : "Thread"}</h2>
+        {pane.kind === "task" || !pane.peer ? <span className="chat-heading-caption">{channelTitle(pane.kind === "task" ? pane.channel : pane.root.channel)}</span> : null}
+      </div><Button type="button" variant="outline" onClick={() => setPane(undefined)}>Close</Button></header>
       <div className="chat-pane-body">
         {pane.kind === "task" ? task ? <>
           <div className="chat-task-meta"><TaskStatus task={task} /><span>Opened by {name(task.owner)}</span></div>

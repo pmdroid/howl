@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Button } from "./components/ui/button";
 
 type Device = { id: string; fingerprint: string };
 type Membership = "unconfigured" | "legacy" | "founder" | "pending" | "approved" | "denied";
@@ -74,10 +75,10 @@ export function DeviceApprovals({ api }: { api: Api }) {
   }
 
   return <>
-    <header className="topbar"><span className="wordmark">Howl</span>
-      <button type="button" disabled={busy || loading} onClick={() => { setLoading(true); refresh(value => value + 1); }}>
+    <header className="topbar"><a className="wordmark" href="/">Howl</a>
+      <Button type="button" variant="outline" disabled={busy || loading} onClick={() => { setLoading(true); refresh(value => value + 1); }}>
         {loading ? "Refreshing…" : "Refresh"}
-      </button>
+      </Button>
     </header>
     <main className="approvals">
       <h1>Device approvals</h1>
@@ -92,10 +93,10 @@ export function DeviceApprovals({ api }: { api: Api }) {
           <ul className="device-requests">{requests.pending.map(device => <li key={device.id}>
             <Identity device={device} />
             <div className="device-actions" role="group" aria-label={`Decision for device ${device.id}`}>
-              <button type="button" className="primary" disabled={busy || loading || !!loadError}
-                onClick={() => void decide(device, "approve_device")}>Approve</button>
-              <button type="button" className="pause" disabled={busy || loading || !!loadError}
-                onClick={() => void decide(device, "deny_device")}>Deny</button>
+              <Button type="button" disabled={busy || loading || !!loadError}
+                onClick={() => void decide(device, "approve_device")}>Approve</Button>
+              <Button type="button" variant="destructive" disabled={busy || loading || !!loadError}
+                onClick={() => void decide(device, "deny_device")}>Deny</Button>
             </div>
           </li>)}</ul>
         </> : <p className="approval-empty">No devices are waiting for approval.</p>}
