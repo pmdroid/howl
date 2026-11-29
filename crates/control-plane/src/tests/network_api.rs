@@ -356,16 +356,32 @@ pub(super) struct Owner {
 
 impl Owner {
     pub(super) async fn sign_in(control: &ControlPlane, account: i64) -> Self {
+        Self::sign_in_as(control, account, None).await
+    }
+
+    pub(super) async fn sign_in_as(
+        control: &ControlPlane,
+        account: i64,
+        login: Option<&str>,
+    ) -> Self {
         let mut conn = control.pool.get().await.unwrap();
         let tx = conn.transaction().await.unwrap();
         crate::account_network::ensure(control, &tx, account)
             .await
             .unwrap();
+        if let Some(login) = login {
+            tx.execute(
+                "UPDATE howl_control.networks SET github_login=$2 WHERE github_id=$1",
+                &[&account, &login],
+            )
+            .await
+            .unwrap();
+        }
         let secret = crate::random().unwrap();
         tx.execute(
-            "INSERT INTO howl_control.web_sessions (token_digest,github_id,expires_at)
-            VALUES ($1,$2,now()+interval '1 hour')",
-            &[&&proof::hash(&secret)[..], &account],
+            "INSERT INTO howl_control.web_sessions (token_digest,github_id,github_login,expires_at)
+            VALUES ($1,$2,$3,now()+interval '1 hour')",
+            &[&&proof::hash(&secret)[..], &account, &login],
         )
         .await
         .unwrap();

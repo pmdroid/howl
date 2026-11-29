@@ -26,6 +26,7 @@ mod mailbox_http;
 mod network;
 mod proof;
 mod sessions;
+mod team;
 mod web_login;
 
 pub use enrollment::{EnrollmentPin, TrustedDevice, pin_enrollment};
@@ -120,6 +121,7 @@ impl ControlPlane {
                 .merge(link::routes())
                 .merge(device_details::routes())
                 .merge(account_network::routes())
+                .merge(team::routes())
                 .merge(mailbox_http::settings_routes())
                 .merge(account_dashboard::routes());
         }
@@ -177,6 +179,8 @@ pub async fn migrate(pool: &Pool) -> Result<()> {
     tx.batch_execute(include_str!("../migrations/014_mailbox_opt_in.sql"))
         .await?;
     tx.batch_execute(include_str!("../migrations/015_discovery_v2.sql"))
+        .await?;
+    tx.batch_execute(include_str!("../migrations/016_team_invites.sql"))
         .await?;
     tx.commit().await?;
     Ok(())

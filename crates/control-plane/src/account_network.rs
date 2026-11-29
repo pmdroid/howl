@@ -85,6 +85,8 @@ struct Device {
     id: String,
     fingerprint: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_login: Option<String>,
 }
 
 impl From<PeerCertificate> for Device {
@@ -93,6 +95,7 @@ impl From<PeerCertificate> for Device {
             id: hex::encode(peer.device_id()),
             name: crate::device_details::default_name(peer.device_id()),
             fingerprint: hex::encode(peer.fingerprint()),
+            github_login: None,
         }
     }
 }
@@ -153,12 +156,28 @@ async fn devices(
         .into_iter()
         .map(|row| (row.get(0), (row.get(1), row.get(2))))
         .collect();
+    let teammates: std::collections::HashMap<String, (String, String)> = tx
+        .query(
+            "SELECT encode(device_id,'hex'), encode(fingerprint,'hex'), github_login
+             FROM howl_control.team_devices WHERE owner_github_id=$1
+             AND device_id IN (SELECT decode(unnest($2::text[]),'hex'))",
+            &[&github, &ids],
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), (row.get(1), row.get(2))))
+        .collect();
     for device in devices.pending.iter_mut().chain(&mut devices.approved) {
         if let Some((fingerprint, label)) = labels.get(&device.id) {
             if fingerprint != &device.fingerprint {
                 return Err(Error::Conflict);
             }
             device.name.clone_from(label);
+        }
+        if let Some((fingerprint, login)) = teammates.get(&device.id)
+            && fingerprint == &device.fingerprint
+        {
+            device.github_login = Some(login.clone());
         }
     }
     tx.commit().await?;
