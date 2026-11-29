@@ -290,3 +290,145 @@ async fn device_link_redeems_exact_owner_approval_once() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL roles"]
+async fn team_invite_requires_the_target_github_account_and_owner_approval() {
+    let (control, server, account) = account_control().await;
+    let (owner, guest, outsider) = tokio::join!(
+        Owner::sign_in_as(&control, account, Some("team-owner")),
+        Owner::sign_in_as(&control, account + 1, Some("Teammate")),
+        Owner::sign_in_as(&control, account + 2, Some("uninvited")),
+    );
+    let invite = success(
+        owner
+            .http
+            .post(format!("{}/api/team/invites", server.url))
+            .header("origin", WEB_ORIGIN)
+            .header("cookie", &owner.cookie)
+            .json(&json!({"github_login":"@Teammate"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let code = string(&invite, "code");
+    let states = tempfile::tempdir().unwrap();
+    let state = states.path().join("teammate");
+    let identity = enrollment_identity(&state, [61, 62, 63, 64]);
+    let link = Link::create(&server, &identity, 62).await;
+    let duplicate = Link::create(&server, &identity, 62).await;
+    let claim = |viewer: &Owner, link: &Link| {
+        viewer
+            .http
+            .post(format!("{}/api/device-links/view", server.url))
+            .header("cookie", &viewer.cookie)
+            .header("origin", WEB_ORIGIN)
+            .json(&json!({"secret":link.secret,"invite":code}))
+            .send()
+    };
+    assert_eq!(
+        claim(&outsider, &link).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let claimed = success(claim(&guest, &link).await.unwrap()).await;
+    assert_eq!(claimed["network_owner"], "team-owner");
+    assert_eq!(claimed["team"], true);
+    assert_eq!(claimed["state"], "pending");
+    assert_eq!(
+        claim(&guest, &duplicate).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let pending = owner.view(&server).await["pending"][0].clone();
+    assert_eq!(pending["id"], claimed["device"]);
+    assert_eq!(pending["fingerprint"], claimed["fingerprint"]);
+    assert_eq!(pending["github_login"], "teammate");
+    for other in [&guest, &outsider] {
+        assert_eq!(other.view(&server).await["pending"], json!([]));
+        assert_eq!(
+            other.decide(&server, "approve", &pending).await,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        link.browser(&guest, &server, Some("approve"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let bound = success(link.poll(&link.nonce, None, &link.key).await).await;
+    let records = serde_json::from_value::<Vec<String>>(bound["authority"].clone()).unwrap();
+    let candidate = hosted::candidate(&state, &records, string(&bound, "designation")).unwrap();
+    let waiting = success(
+        link.poll(string(&bound, "nonce"), Some(&candidate), &link.key)
+            .await,
+    )
+    .await;
+    assert_eq!(waiting["state"], "waiting");
+    assert!(waiting.get("credentials").is_none());
+    assert_eq!(
+        owner.decide(&server, "approve", &pending).await,
+        StatusCode::NO_CONTENT
+    );
+    let result = success(
+        link.poll(string(&waiting, "nonce"), Some(&candidate), &link.key)
+            .await,
+    )
+    .await;
+    assert_eq!(result["state"], "approved");
+    let credentials = &result["credentials"];
+    let session = &credentials["session"];
+    assert_eq!(session["github_id"], account + 1);
+    let device = Device {
+        key: link.key,
+        session: crate::Credentials {
+            access_token: string(credentials, "access_token").to_owned(),
+            refresh_token: string(credentials, "refresh_token").to_owned(),
+            expires_in: credentials["expires_in"].as_u64().unwrap() as u32,
+            session: crate::PendingSession {
+                id: string(session, "id").to_owned(),
+                github_id: account + 1,
+                device_id: string(session, "device_id").to_owned(),
+                signing_key: string(session, "signing_key").to_owned(),
+                team_owner: None,
+            },
+        },
+    };
+    let enrolled = device.view(&server).await;
+    assert_eq!(enrolled["network"], claimed["network"]);
+    assert_eq!(enrolled["state"], "approved");
+    assert_eq!(owner.view(&server).await["approved"], json!([pending]));
+    assert_eq!(guest.view(&server).await["approved"], json!([]));
+    let hint = signed_hint(
+        &link.peer,
+        &device.key,
+        howl::discovery::now().unwrap(),
+        4201,
+    );
+    assert_eq!(
+        send_hint(
+            &guest.http,
+            &server.url,
+            &device.session,
+            &device.key,
+            &link.peer,
+            &hint
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    for operation in ["network-approve", "network-register", "enrollment"] {
+        assert_eq!(
+            guest
+                .http
+                .post(format!("{}/v1/auth/challenge", server.url))
+                .bearer_auth(&device.session.access_token)
+                .json(&json!({"operation":operation}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}

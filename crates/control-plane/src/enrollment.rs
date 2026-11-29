@@ -267,7 +267,7 @@ async fn enrolled(tx: &Transaction<'_>, session: &PendingSession) -> Result<Trus
          JOIN howl_control.enrollment_pins p ON p.account_id = d.account_id
             AND p.authority_head = d.authority_head AND p.designation_digest = d.designation_digest
          WHERE p.github_id = $1 AND d.device_id = $2 AND d.signing_key = $3",
-            &[&session.github_id, &&device_id[..], &&signing_key[..]],
+            &[&session.network_owner(), &&device_id[..], &&signing_key[..]],
         )
         .await?
         .ok_or(Error::Unauthorized)?;

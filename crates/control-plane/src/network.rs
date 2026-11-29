@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -57,6 +57,8 @@ struct View {
     authority: Vec<String>,
     designation: Option<String>,
     pending: Vec<Candidate>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    device_names: BTreeMap<String, String>,
 }
 
 pub(crate) struct Hosted {
@@ -135,7 +137,10 @@ pub(crate) async fn signed_network(
             body,
         )
         .await?;
-    let network = hosted(tx, session.github_id).await?;
+    let network = hosted(tx, session.network_owner()).await?;
+    if session.team_owner.is_some() && network.is_none() {
+        return Err(Error::Unauthorized);
+    }
     Ok((session, network))
 }
 
@@ -152,10 +157,11 @@ async fn read(State(control): State<Arc<ControlPlane>>, headers: HeaderMap) -> R
         authority: Vec::new(),
         designation: None,
         pending: Vec::new(),
+        device_names: BTreeMap::new(),
     };
     if let Some(network) = network {
         view.account_managed = network.signer.is_some();
-        let founder = network.is_founder(&session)?;
+        let founder = session.team_owner.is_none() && network.is_founder(&session)?;
         view.state = if founder { "founder" } else { "pending" };
         view.network = Some(hex::encode(network.channel));
         view.founder = Some(hex::encode(network.founder));
@@ -169,8 +175,28 @@ async fn read(State(control): State<Arc<ControlPlane>>, headers: HeaderMap) -> R
                 }
             }
             if founder || view.state == "approved" {
+                let mut devices = Vec::new();
+                for member in &snapshot.devices {
+                    devices.push(hex::encode(
+                        member.identity().map_err(|_| Error::Internal)?.device_id(),
+                    ));
+                }
+                view.device_names = tx
+                    .query(
+                        "SELECT encode(device_id,'hex'),name FROM howl_control.device_details
+                     WHERE github_id=$1 AND name IS NOT NULL
+                     AND device_id IN (SELECT decode(unnest($2::text[]),'hex'))",
+                        &[&session.network_owner(), &devices],
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.get(0), row.get(1)))
+                    .collect();
                 view.snapshot = Some(snapshot);
             }
+        }
+        if session.team_owner.is_some() && view.state != "approved" {
+            return Err(Error::Unauthorized);
         }
         if founder {
             view.pending = pending(&tx, session.github_id).await?;

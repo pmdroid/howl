@@ -47,7 +47,7 @@ button:disabled { opacity: .6; cursor: wait; }
 #error { color: #792d26; }
 #retry, #login .button { margin-top: .8rem; }
 #network code, .device-id { font-size: .88rem; }
-#requests, #members, #transfer { margin-top: 2rem; }
+#requests, #members, #transfer, #team, #link-choice { margin-top: 2rem; }
 #empty, #instructions { margin: .75rem 0; }
 ul { list-style: none; padding: 0; }
 li { background: var(--paper); padding: 1.25rem; border-block-start: 1px solid var(--line); }
@@ -76,7 +76,13 @@ li h3 { margin: 0 0 .65rem; font-size: 1.12rem; overflow-wrap: anywhere; }
 #peer-connections li + li { border-top: 1px solid var(--line); }
 #editor { max-width: 32rem; margin-top: 1.2rem; }
 #editor label { display: block; font-weight: 600; }
-#name { display: block; width: 100%; min-height: 2.75rem; margin-top: .3rem; padding: .45rem .7rem; border: 1px solid #7e9989; border-radius: 5px; font: inherit; color: inherit; background: var(--paper); }
+#name, .invite-form input { display: block; width: 100%; min-height: 2.75rem; margin-top: .3rem; padding: .45rem .7rem; border: 1px solid #7e9989; border-radius: 5px; font: inherit; color: inherit; background: var(--paper); }
+.invite-form:not([hidden]) { display: grid; gap: .45rem; max-width: 32rem; margin-top: .65rem; }
+.invite-form label { font-weight: 600; }
+.invite-form input { margin: 0; }
+.invite-form button { justify-self: start; }
+#invite-code, #join-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.github-login { margin: -.4rem 0 .65rem; overflow-wrap: anywhere; }
 #name-error { color: #792d26; margin-top: .4rem; }
 #editor .actions { margin-top: .65rem; }
 @media (max-width: 36rem) {

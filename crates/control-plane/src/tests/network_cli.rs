@@ -67,6 +67,32 @@ impl Cli {
         node
     }
 
+    async fn start_link(&self, state: &Path, name: &str, origin: &str) -> (Child, String, String) {
+        let mut login = self
+            .command(&["control", "login", "--name", name], state, &[])
+            .env("HOWL_NO_BROWSER", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(login.stdout.take().unwrap()).lines();
+        let (secret, fingerprint) = timeout(Duration::from_secs(10), async {
+            let link = lines.next_line().await.unwrap().unwrap();
+            let secret = link
+                .strip_prefix(&format!("Open {origin}/link#"))
+                .expect("expected a private Howl device link");
+            assert_eq!(secret.len(), 64);
+            let fingerprint = lines.next_line().await.unwrap().unwrap();
+            (
+                secret.to_owned(),
+                field(&fingerprint, "Fingerprint ").to_owned(),
+            )
+        })
+        .await
+        .unwrap();
+        login.stdout = Some(lines.into_inner().into_inner());
+        (login, secret, fingerprint)
+    }
+
     async fn send(&self, state: &Path, channel: &str, peer: &str, text: &str) -> Output {
         let mut sender = self
             .command(&["send"], state, &[channel, peer, "-"])
@@ -255,7 +281,7 @@ async fn github_login_and_owner_approval_connect_two_devices_over_iroh() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL roles and HOWL_TEST_CONTROL_CLI"]
-async fn native_device_joins_from_a_howl_browser_link() {
+async fn native_team_devices_join_from_browser_links_and_exchange_messages() {
     use super::network_api::{Owner, WEB_ORIGIN};
 
     let admin = pool("HOWL_TEST_CONTROL_DATABASE_OWNER");
@@ -277,35 +303,18 @@ async fn native_device_joins_from_a_howl_browser_link() {
     let server = serve(control.clone().router()).await;
     let account = i64::from_be_bytes(crate::random().unwrap()[..8].try_into().unwrap())
         .saturating_abs()
-        .max(1);
-    let owner = Owner::sign_in(&control, account).await;
+        .max(2);
+    let (owner, teammate) = tokio::join!(
+        Owner::sign_in_as(&control, account, Some("team-owner")),
+        Owner::sign_in_as(&control, account - 1, Some("teammate"))
+    );
     let cli = Cli {
         binary: std::env::var_os("HOWL_TEST_CONTROL_CLI").unwrap(),
         url: server.url.clone(),
     };
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("device");
-    let mut login = cli
-        .command(&["control", "login", "--name", "Lab notebook"], &path, &[])
-        .env("HOWL_NO_BROWSER", "1")
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(login.stdout.take().unwrap()).lines();
-    let (secret, fingerprint) = timeout(Duration::from_secs(10), async {
-        let link = lines.next_line().await.unwrap().unwrap();
-        let secret = link
-            .strip_prefix(&format!("Open {WEB_ORIGIN}/link#"))
-            .expect("expected a private Howl device link");
-        assert_eq!(secret.len(), 64);
-        let fingerprint = lines.next_line().await.unwrap().unwrap();
-        (
-            secret.to_owned(),
-            field(&fingerprint, "Fingerprint ").to_owned(),
-        )
-    })
-    .await
-    .unwrap();
+    let (mut login, secret, fingerprint) = cli.start_link(&path, "Lab notebook", WEB_ORIGIN).await;
     let http = Client::new();
     let request = |operation: &str| {
         http.post(format!("{}/api/device-links/{operation}", server.url))
@@ -358,4 +367,80 @@ async fn native_device_joins_from_a_howl_browser_link() {
     assert_eq!(detail["state"], "approved");
     let again = success_text(cli.run(&["control", "login"], &path, &[]).await);
     assert!(!again.contains("/link#"));
+
+    let invite = success(
+        http.post(format!("{}/api/team/invites", server.url))
+            .header("cookie", &owner.cookie)
+            .header("origin", WEB_ORIGIN)
+            .json(&json!({"github_login":"teammate"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let guest = root.path().join("teammate");
+    let (mut login, secret, fingerprint) = cli.start_link(&guest, "Teammate", WEB_ORIGIN).await;
+    let claimed = success(
+        http.post(format!("{}/api/device-links/view", server.url))
+            .header("cookie", &teammate.cookie)
+            .header("origin", WEB_ORIGIN)
+            .json(&json!({"secret":secret,"invite":invite["code"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(claimed["fingerprint"], fingerprint);
+    assert_eq!(claimed["network"], view["network"]);
+    assert_eq!(
+        http.post(format!("{}/api/devices/approve", server.url))
+            .header("cookie", &owner.cookie)
+            .header("origin", WEB_ORIGIN)
+            .json(&json!({"device":claimed["device"],"fingerprint":fingerprint}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        timeout(Duration::from_secs(30), login.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let channel = string(&view, "network");
+    let mut owner_mesh = cli.start_mesh(&path).await;
+    let mut guest_mesh = cli.start_mesh(&guest).await;
+    for (sender, recipient, message) in [
+        (&guest, &path, "hello from teammate"),
+        (&path, &guest, "hello from owner"),
+    ] {
+        howl::interaction::LocalInteraction::new(sender)
+            .post(proof::decode(channel).unwrap(), message)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(25), async {
+            loop {
+                let received = success_text(cli.run(&["read"], recipient, &[channel]).await);
+                if received.contains(message) {
+                    break;
+                }
+                sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("team message was not delivered over iroh");
+    }
+    for (state, mesh) in [(&path, &mut owner_mesh), (&guest, &mut guest_mesh)] {
+        success_text(cli.run(&["mesh", "stop"], state, &[]).await);
+        assert!(
+            timeout(Duration::from_secs(10), mesh.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
 }

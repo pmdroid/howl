@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     ControlPlane, Error, Id, Result, account_network, credential_digest, id, network, proof,
-    random, sessions, web_login,
+    random, sessions, team, web_login,
 };
 
 pub(crate) fn routes() -> Router<Arc<ControlPlane>> {
@@ -114,6 +114,7 @@ fn stored_peer(row: &Row) -> Result<PeerCertificate> {
 #[serde(deny_unknown_fields)]
 struct BrowserLink {
     secret: String,
+    invite: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -138,15 +139,25 @@ async fn view(
     Json(input): Json<BrowserLink>,
 ) -> Result<Json<Value>> {
     web_login::same_origin(&control, &headers)?;
-    let github = web_login::owner(&control, &headers).await?;
+    let viewer = web_login::viewer(&control, &headers).await?;
     let digest = credential_digest(&input.secret)?;
     let mut conn = control.pool.get().await?;
     let tx = conn.transaction().await?;
     let row = tx.query_opt(
-        "SELECT peer,github_id,channel,designation,suggested_name FROM howl_control.device_links WHERE secret_digest=$1
-         AND (github_id IS NULL OR github_id=$2) AND expires_at>now() FOR UPDATE",
-        &[&&digest[..],&github],
+        "SELECT peer,github_id,channel,designation,suggested_name,member_github_id FROM howl_control.device_links WHERE secret_digest=$1
+         AND (github_id IS NULL OR COALESCE(member_github_id,github_id)=$2) AND expires_at>now() FOR UPDATE",
+        &[&&digest[..],&viewer.github],
     ).await?.ok_or(Error::NotFound)?;
+    let linked_owner = row.get::<_, Option<i64>>("github_id");
+    let mut member = row.get::<_, Option<i64>>("member_github_id");
+    let github = match (linked_owner, input.invite.as_deref()) {
+        (Some(github), _) => github,
+        (None, Some(invite)) => {
+            member = Some(viewer.github);
+            team::claim(&tx, &viewer, invite).await?
+        }
+        (None, None) => viewer.github,
+    };
     let network = network::hosted(&tx, github).await?.ok_or(Error::Conflict)?;
     let snapshot = network
         .snapshot
@@ -154,7 +165,7 @@ async fn view(
         .ok_or(Error::Conflict)?;
     let designation = snapshot.pin().map_err(|_| Error::Internal)?.2;
     let peer = stored_peer(&row)?;
-    if row.get::<_, Option<i64>>("github_id").is_none() {
+    if linked_owner.is_none() {
         let existing = tx
             .query_opt(
                 "SELECT candidate,denied FROM howl_control.network_requests
@@ -164,6 +175,9 @@ async fn view(
             .await?;
         let mut decision: Option<&str> = None;
         if let Some(existing) = existing {
+            if member.is_some() {
+                return Err(Error::Conflict);
+            }
             let candidate: Candidate =
                 serde_json::from_value(existing.get(0)).map_err(|_| Error::Internal)?;
             if candidate
@@ -178,25 +192,33 @@ async fn view(
                 decision = Some("denied");
             }
         }
-        for member in &snapshot.devices {
-            let approved = member.identity().map_err(|_| Error::Internal)?;
-            if approved.device_id() == peer.device_id() && approved.as_bytes() != peer.as_bytes() {
-                return Err(Error::Conflict);
+        let mut already_enrolled = false;
+        for device in &snapshot.devices {
+            let approved = device.identity().map_err(|_| Error::Internal)?;
+            if approved.device_id() == peer.device_id() {
+                if approved.as_bytes() != peer.as_bytes() {
+                    return Err(Error::Conflict);
+                }
+                already_enrolled = true;
             }
         }
+        if member.is_some() {
+            team::bind_device(&tx, github, &viewer, &peer, already_enrolled).await?;
+        }
         let changed = tx.execute(
-            "INSERT INTO howl_control.device_link_requests(github_id,device_id,peer,decision,expires_at)
-            SELECT $1,$2,$3,$4,expires_at FROM howl_control.device_links WHERE secret_digest=$5
+            "INSERT INTO howl_control.device_link_requests(github_id,device_id,peer,decision,expires_at,member_github_id)
+            SELECT $1,$2,$3,$4,expires_at,$6 FROM howl_control.device_links WHERE secret_digest=$5
             ON CONFLICT(github_id,device_id) DO UPDATE SET expires_at=GREATEST(device_link_requests.expires_at,EXCLUDED.expires_at),
               decision=COALESCE(EXCLUDED.decision,device_link_requests.decision)
-            WHERE device_link_requests.peer=EXCLUDED.peer",
-            &[&github, &&peer.device_id()[..], &&peer.as_bytes()[..], &decision, &&digest[..]],
+            WHERE device_link_requests.peer=EXCLUDED.peer
+              AND device_link_requests.member_github_id IS NOT DISTINCT FROM EXCLUDED.member_github_id",
+            &[&github, &&peer.device_id()[..], &&peer.as_bytes()[..], &decision, &&digest[..], &member],
         ).await?;
         if changed != 1 {
             return Err(Error::Conflict);
         }
-        tx.execute("UPDATE howl_control.device_links SET github_id=$2,channel=$3,designation=$4 WHERE secret_digest=$1",
-            &[&&digest[..],&github,&&network.channel[..],&&designation[..]]).await?;
+        tx.execute("UPDATE howl_control.device_links SET github_id=$2,channel=$3,designation=$4,member_github_id=$5 WHERE secret_digest=$1",
+            &[&&digest[..],&github,&&network.channel[..],&&designation[..],&member]).await?;
     } else {
         check_target(&row, &network.channel, &designation)?;
     }
@@ -209,7 +231,9 @@ async fn view(
         "name": label,
         "fingerprint": hex::encode(peer.fingerprint()),
         "network": hex::encode(network.channel),
-        "state": decision.as_deref().unwrap_or("pending")
+        "state": decision.as_deref().unwrap_or("pending"),
+        "team": member.is_some(),
+        "network_owner": network.github_login.filter(|_| member.is_some())
     })))
 }
 
@@ -235,7 +259,7 @@ async fn decide(
     let row = tx
         .query_opt(
             "SELECT peer,channel,designation FROM howl_control.device_links
-         WHERE secret_digest=$1 AND github_id=$2 AND expires_at>now() FOR UPDATE",
+         WHERE secret_digest=$1 AND github_id=$2 AND member_github_id IS NULL AND expires_at>now() FOR UPDATE",
             &[&&digest[..], &github],
         )
         .await?
@@ -293,7 +317,7 @@ async fn poll(
     let mut conn = control.pool.get().await?;
     let tx = conn.transaction().await?;
     let row = tx.query_opt(
-        "SELECT nonce,peer,github_id,channel,designation,sealed_credentials FROM howl_control.device_links
+        "SELECT nonce,peer,github_id,channel,designation,sealed_credentials,member_github_id FROM howl_control.device_links
          WHERE id=$1 AND expires_at>now() FOR UPDATE",&[&&link[..]],
     ).await?.ok_or(Error::NotFound)?;
     let peer = stored_peer(&row)?;
@@ -366,8 +390,15 @@ async fn poll(
                 )
                 .await?;
             }
-            let credentials =
-                sessions::begin(&tx, github, *peer.device_id(), peer.signing_public()).await?;
+            let member = row.get::<_, Option<i64>>("member_github_id");
+            let credentials = sessions::begin_scoped(
+                &tx,
+                member.unwrap_or(github),
+                member.map(|_| github),
+                *peer.device_id(),
+                peer.signing_public(),
+            )
+            .await?;
             let plain =
                 Zeroizing::new(serde_json::to_vec(&credentials).map_err(|_| Error::Internal)?);
             let sealed = control.seal(&context, &plain)?;

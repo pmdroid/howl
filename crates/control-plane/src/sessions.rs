@@ -14,6 +14,14 @@ pub struct PendingSession {
     pub github_id: i64,
     pub device_id: String,
     pub signing_key: String,
+    #[serde(skip)]
+    pub(crate) team_owner: Option<i64>,
+}
+
+impl PendingSession {
+    pub(crate) fn network_owner(&self) -> i64 {
+        self.team_owner.unwrap_or(self.github_id)
+    }
 }
 
 #[derive(Serialize)]
@@ -34,6 +42,7 @@ impl Drop for Credentials {
 pub(crate) struct Session {
     id: Id,
     github_id: i64,
+    team_owner: Option<i64>,
     device_id: Id,
     signing_key: Id,
 }
@@ -45,7 +54,27 @@ impl Session {
             github_id: self.github_id,
             device_id: hex::encode(self.device_id),
             signing_key: hex::encode(self.signing_key),
+            team_owner: self.team_owner,
         }
+    }
+
+    fn allows(&self, operation: &str) -> bool {
+        self.team_owner.is_none()
+            || matches!(
+                operation,
+                "session"
+                    | "refresh"
+                    | "revoke"
+                    | "network-read"
+                    | "enrollment-read"
+                    | "discovery-read"
+                    | "discovery-write"
+                    | howl::discovery_client::MESH_STATUS_OPERATION
+                    | "mailbox-fetch"
+                    | "mailbox-range"
+                    | "mailbox-ack"
+                    | "mailbox-deposit"
+            )
     }
 }
 
@@ -80,6 +109,9 @@ impl ControlPlane {
         }
         let digest = proof::credential_digest(credential)?;
         let (session, _) = session(tx, &digest, false).await?;
+        if !session.allows(operation) {
+            return Err(Error::Unauthorized);
+        }
         self.prove(tx, proof, &session, operation, digest, body)
             .await?;
         Ok(session.public())
@@ -95,6 +127,9 @@ impl ControlPlane {
         let tx = connection.transaction().await?;
         let refresh = matches!(operation, "refresh" | "revoke");
         let (session, _) = session(&tx, &digest, refresh).await?;
+        if !session.allows(operation) {
+            return Err(Error::Unauthorized);
+        }
         let nonce = proof::issue(&tx, &session.id, operation, &digest).await?;
         tx.commit().await?;
         Ok(nonce)
@@ -165,6 +200,16 @@ pub(crate) async fn begin(
     device_id: Id,
     signing_key: Id,
 ) -> Result<Credentials> {
+    begin_scoped(tx, github_id, None, device_id, signing_key).await
+}
+
+pub(crate) async fn begin_scoped(
+    tx: &Transaction<'_>,
+    github_id: i64,
+    team_owner: Option<i64>,
+    device_id: Id,
+    signing_key: Id,
+) -> Result<Credentials> {
     tx.execute(
         "DELETE FROM howl_control.pending_sessions WHERE expires_at <= clock_timestamp()",
         &[],
@@ -173,12 +218,13 @@ pub(crate) async fn begin(
     let session = Session {
         id: random()?,
         github_id,
+        team_owner,
         device_id,
         signing_key,
     };
-    tx.execute("INSERT INTO howl_control.pending_sessions (id, github_id, device_id, signing_key, expires_at)
-         VALUES ($1, $2, $3, $4, clock_timestamp() + interval '30 days')",
-        &[&&session.id[..], &github_id, &&device_id[..], &&signing_key[..]],
+    tx.execute("INSERT INTO howl_control.pending_sessions (id, github_id, device_id, signing_key, expires_at, team_owner)
+         VALUES ($1, $2, $3, $4, clock_timestamp() + interval '30 days', $5)",
+        &[&&session.id[..], &github_id, &&device_id[..], &&signing_key[..], &team_owner],
     ).await?;
     issue(tx, &session).await
 }
@@ -186,9 +232,13 @@ pub(crate) async fn begin(
 async fn session(tx: &Transaction<'_>, digest: &Id, refresh: bool) -> Result<(Session, bool)> {
     let row = tx
         .query_opt(
-            "SELECT s.id, s.github_id, s.device_id, s.signing_key, t.spent
+            "SELECT s.id, s.github_id, s.device_id, s.signing_key, t.spent, s.team_owner
          FROM howl_control.tokens t JOIN howl_control.pending_sessions s ON s.id = t.session_id
-         WHERE t.digest = $1 AND t.refresh = $2 AND NOT s.revoked FOR UPDATE OF s, t",
+         WHERE t.digest = $1 AND t.refresh = $2 AND NOT s.revoked AND
+           (s.team_owner IS NULL OR EXISTS (
+               SELECT 1 FROM howl_control.team_devices d
+               WHERE d.owner_github_id=s.team_owner AND d.device_id=s.device_id AND d.member_github_id=s.github_id
+           )) FOR UPDATE OF s, t",
             &[&&digest[..], &refresh],
         )
         .await?
@@ -212,6 +262,7 @@ fn read_session(row: &Row) -> Result<Session> {
     Ok(Session {
         id: id(row, 0)?,
         github_id: row.get(1),
+        team_owner: row.get(5),
         device_id: id(row, 2)?,
         signing_key: id(row, 3)?,
     })

@@ -166,9 +166,9 @@ async fn callback(
     .await?;
     let token = Zeroizing::new(random()?);
     tx.execute(
-        "INSERT INTO howl_control.web_sessions (token_digest,github_id,expires_at)
-         VALUES ($1,$2,now()+interval '12 hours')",
-        &[&&proof::hash(&token[..])[..], &github_id],
+        "INSERT INTO howl_control.web_sessions (token_digest,github_id,github_login,expires_at)
+         VALUES ($1,$2,$3,now()+interval '12 hours')",
+        &[&&proof::hash(&token[..])[..], &github_id, &user.login],
     )
     .await?;
     tx.commit().await?;
@@ -183,13 +183,25 @@ fn session_digest(headers: &HeaderMap) -> Result<Id> {
 }
 
 pub(crate) async fn owner(control: &ControlPlane, headers: &HeaderMap) -> Result<i64> {
+    Ok(viewer(control, headers).await?.github)
+}
+
+pub(crate) struct Viewer {
+    pub(crate) github: i64,
+    pub(crate) login: Option<String>,
+}
+
+pub(crate) async fn viewer(control: &ControlPlane, headers: &HeaderMap) -> Result<Viewer> {
     origin(control)?;
     let digest = session_digest(headers)?;
     let row = control.pool.get().await?.query_opt(
-        "SELECT github_id FROM howl_control.web_sessions WHERE token_digest=$1 AND expires_at > now()",
+        "SELECT github_id, github_login FROM howl_control.web_sessions WHERE token_digest=$1 AND expires_at > now()",
         &[&&digest[..]],
     ).await?.ok_or(Error::Unauthorized)?;
-    Ok(row.get(0))
+    Ok(Viewer {
+        github: row.get(0),
+        login: row.get(1),
+    })
 }
 
 #[derive(serde::Serialize)]
