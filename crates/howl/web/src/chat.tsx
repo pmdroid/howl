@@ -6,12 +6,13 @@ import { Input } from "./components/ui/input";
 import { Textarea } from "./components/ui/textarea";
 
 type Api = <T>(action: string, fields?: Record<string, unknown>) => Promise<T>;
-type Peer = { id: string; name: string | null };
-type Channel = { id: string; name: string; peers: Peer[]; unread: number | null; source?: string | null };
+type Peer = { id: string; name: string | null; can_respond?: boolean };
+type Channel = { id: string; name: string; peers: Peer[]; unread: number | null; source?: string | null; responder?: string | null; responder_unavailable?: boolean; can_set_responder?: boolean };
 type InviteSource = { id: string; peers: Peer[] };
 type Overview = { device: string; enrolled: boolean; channels: Channel[]; invite_source?: InviteSource | null };
-type Message = { channel: string; cursor: number; message: string; sender: string; text: string; time: number; role: string | null; in_reply_to?: string; integration?: string };
-type Page = { events: Omit<Message, "channel">[]; cursor: number; reply_activity_until: number | null; gap: boolean; more: boolean };
+type Message = { channel: string; cursor: number; message: string; sender: string; text: string; time: number; role: string | null; in_reply_to?: string; integration?: string; responder?: string };
+type ReplyActivity = { message: string; device: string };
+type Page = { events: Omit<Message, "channel">[]; cursor: number; reply_activity_until: number | null; channel_reply_activity?: ReplyActivity[]; gap: boolean; more: boolean };
 type TaskState = { status: "ready" } | { status: "claimed"; holder: string; expires_at: number } | { status: "completed"; holder: string };
 type Task = { task: string; owner: string; text: string; state: TaskState; ready: boolean };
 type Update = { action: string; actor: string; request: string; text: string | null };
@@ -48,7 +49,7 @@ function usePoll<T>(load: () => Promise<T>, key: string, delay: number, revision
 
 function useTimeline(api: Api, channelKeys: string, peer?: string) {
   const scope = `${channelKeys}/${peer ?? ""}`;
-  const [snapshot, setSnapshot] = useState<{ scope: string; messages: Message[]; working: boolean; gap: boolean; error?: string }>();
+  const [snapshot, setSnapshot] = useState<{ scope: string; messages: Message[]; working: boolean; channelActivity: ReplyActivity[]; gap: boolean; error?: string }>();
   useEffect(() => {
     if (!channelKeys) return;
     let active = true;
@@ -72,12 +73,13 @@ function useTimeline(api: Api, channelKeys: string, peer?: string) {
           return {
             scope, messages: unseen.length ? [...messages, ...unseen].sort((a, b) => a.cursor - b.cursor).slice(-240) : messages,
             working: results.some(({ page }) => (page.reply_activity_until ?? 0) * 1000 > Date.now()),
+            channelActivity: results.flatMap(({ page }) => page.channel_reply_activity ?? []),
             gap: Boolean(current?.gap || results.some(({ page }) => page.gap)),
           };
         });
         if (results.some(({ page }) => page.more)) delay = 25;
       } catch (reason) {
-        if (active) setSnapshot(previous => ({ scope, messages: [], working: false, gap: false,
+        if (active) setSnapshot(previous => ({ scope, messages: [], working: false, channelActivity: [], gap: false,
           ...(previous?.scope === scope ? previous : {}), error: problem(reason) }));
         delay = 2500;
       }
@@ -217,6 +219,30 @@ function CreateChannel({ source, save, close }: { source: InviteSource; save: (n
   </form>;
 }
 
+function ChannelResponder({ channel, name, save }: { channel: Channel; name: (id: string) => string; save: (value: string | null) => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const options = channel.peers.filter(peer => peer.can_respond);
+  const configured = channel.responder;
+  return <div className="chat-responder">
+    <label>Default responder
+      <select disabled={busy || !channel.can_set_responder} defaultValue={configured ?? ""} onChange={async event => {
+        const select = event.currentTarget;
+        setBusy(true);
+        setError("");
+        try { await save(select.value || null); }
+        catch (reason) { select.value = configured ?? ""; setError(problem(reason)); }
+        finally { setBusy(false); }
+      }}>
+        <option value="">Mentions only</option>
+        {options.map(peer => <option key={peer.id} value={peer.id}>{name(peer.id)}</option>)}
+        {configured && !options.some(peer => peer.id === configured) && <option value={configured} disabled>{name(configured)}{channel.responder_unavailable ? " (unavailable)" : ""}</option>}
+      </select>
+    </label>
+    {error && <span role="alert" className="chat-error">{error}</span>}
+  </div>;
+}
+
 export function Chat({ api }: { api: Api }) {
   const [overviewRevision, setOverviewRevision] = useState(0);
   const overview = usePoll(() => api<Overview>("chat_overview"), "overview", 4000, overviewRevision);
@@ -251,6 +277,10 @@ export function Chat({ api }: { api: Api }) {
   const device = overview?.data?.device;
   const name = (id: string) => id === device ? "You" : names.get(id) ?? `Device ${short(id)}`;
   const author = (message: Message) => message.integration ? "Integration" : message.role === "task_update" ? "Task update" : name(message.sender);
+  const activityFor = (message: Message) => {
+    const agents = (timeline?.channelActivity ?? []).filter(activity => activity.message === message.message).map(activity => name(activity.device));
+    return agents.length > 0 && <span role="status" className="chat-working">{agents.join(", ")} working</span>;
+  };
   const openCount = tasks?.data?.channels.reduce((count, group) => count + group.tasks.length, 0);
   const channelTitle = (id: string) => `#${channelNames.get(id) ?? `channel-${short(id)}`}`;
   const destination = peer ? name(peer.id) : channel ? channelTitle(channel.id) : "Channels";
@@ -367,8 +397,14 @@ export function Chat({ api }: { api: Api }) {
         {activity && !showTasks && channels.length > 0 && <span className="chat-heading-caption">Across {channels.length} {channels.length === 1 ? "channel" : "channels"}</span>}
       </div>
         {!activity && !showTasks && peer && timeline?.working && <span role="status" className="chat-working">Working</span>}
-        {selected && <Button ref={renameButton} type="button" variant="outline" aria-expanded={renaming}
-          onClick={() => setRenaming(!renaming)}>Rename</Button>}
+        {selected && <div className="chat-channel-controls">
+          <ChannelResponder key={`${selected.id}/${selected.responder ?? ""}`} channel={selected} name={name} save={async responder => {
+            await api("chat_set_responder", { channel: selected.id, responder });
+            setOverviewRevision(version => version + 1);
+          }} />
+          <Button ref={renameButton} type="button" variant="outline" aria-expanded={renaming}
+            onClick={() => setRenaming(!renaming)}>Rename</Button>
+        </div>}
       </header>
       {selected && renaming && <RenameChannel key={selected.id} name={selected.name}
         save={async value => {
@@ -400,6 +436,7 @@ export function Chat({ api }: { api: Api }) {
             {activity && <span className="chat-actor" aria-hidden="true">{Array.from(author(message))[0]?.toUpperCase()}</span>}
             <header><strong>{author(message)}</strong>{activity && <Button type="button" variant="ghost" size="xs" className="chat-context" onClick={() => select(message.channel)}>{channelTitle(message.channel)}</Button>}<time>{time(message.time)}</time></header>
             <Text text={message.text} />
+            {activityFor(message) || (message.responder && <span className="chat-meta">Asked {name(message.responder)}{message.responder !== device && !channels.find(item => item.id === message.channel)?.peers.some(peer => peer.id === message.responder && peer.can_respond) ? " · Unavailable" : ""}</span>)}
             <Button type="button" variant="ghost" size="xs" className="chat-thread-link px-0" onClick={() => open(message)}>{message.role === "task" || message.role === "task_update" ? "Open task" : "Open thread"}</Button>
           </article>)}
           <div ref={end} />
@@ -432,6 +469,7 @@ export function Chat({ api }: { api: Api }) {
         </> : <p className={thread?.error ? "chat-error" : "chat-empty"}>{thread?.error ?? "Opening task…"}</p> :
           replies.length ? replies.map(message => <article className="chat-update" key={message.cursor}>
             <strong>{author(message)}</strong> <time>{time(message.time)}</time><Text text={message.text} />
+            {activityFor(message)}
           </article>) : <p className="chat-empty">No recent messages in this thread.</p>}
       </div>
       {pane.kind === "message" && <Composer key={pane.root.message} destination="thread" canCreate={false} reply send={async text => {

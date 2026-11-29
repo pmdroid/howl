@@ -136,6 +136,9 @@ dd { margin: 0 0 .6rem; }
 .chat-heading h1 { font-size: 1.22rem; overflow-wrap: anywhere; }
 .chat-heading-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .7rem; min-width: 0; }
 .chat-heading-caption { color: var(--muted-foreground); font: .72rem/1.5 var(--font-terminal); }
+.chat-channel-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: end; gap: .5rem; }
+.chat-responder { font: .72rem/1.5 var(--font-terminal); }
+.chat-responder select { display: block; min-height: 2rem; max-width: 12rem; padding: .2rem .4rem; }
 .chat-rename { grid-template-columns: minmax(0, 19rem) auto; align-items: end; justify-content: start; gap: .55rem; padding: .75rem 1rem; border-bottom: 1px solid var(--border); background: var(--surface); }
 .chat-rename label, .chat-create label, .chat-create legend { color: var(--muted-foreground); font: 550 .82rem/1.4 var(--font-terminal); }
 .chat-rename-actions, .chat-create-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
