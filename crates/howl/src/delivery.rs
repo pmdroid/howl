@@ -19,7 +19,6 @@ pub(crate) use integration_runs::{
 };
 pub(crate) use mailbox_outbox::MAILBOX_OUTBOX_BATCH;
 pub use messages::{ChannelEvent, ChannelMessage};
-pub(crate) use ongoing::Work;
 pub(crate) use ongoing::{
     ChannelReplies, Exchange as OngoingExchange, Input as OngoingInput,
     Publication as OngoingPublication, Schedule as OngoingSchedule, SharedThread,

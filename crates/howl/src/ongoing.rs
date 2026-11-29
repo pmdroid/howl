@@ -1,6 +1,5 @@
 mod context;
 mod github;
-mod host_work;
 mod tokens;
 mod tools;
 
@@ -46,7 +45,8 @@ const REPLY_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
 struct Configuration {
     model: Option<String>,
     context: Option<context::Policy>,
-    work_runner: Option<tools::RunnerConfig>,
+    #[serde(rename = "work_runner")]
+    _retired_runner: Option<de::IgnoredAny>,
     conversations: Vec<Conversation>,
 }
 
@@ -63,14 +63,10 @@ struct Conversation {
     route: Option<String>,
     repository: PathBuf,
     revision: String,
-    #[serde(default)]
-    work: bool,
-    #[serde(skip)]
-    work_policy: Option<Id>,
-    #[serde(default)]
-    work_control_from: Vec<String>,
-    #[serde(skip)]
-    forwards_work_commands: bool,
+    #[serde(rename = "work")]
+    _retired_work: Option<de::IgnoredAny>,
+    #[serde(rename = "work_control_from")]
+    _retired_work_controls: Option<de::IgnoredAny>,
     #[serde(default)]
     peers: Vec<AgentPeer>,
     #[serde(default)]
@@ -120,16 +116,6 @@ impl Conversation {
                 ));
             }
             rules.mention.make_ascii_lowercase();
-        }
-        if self.work_control_from.len() > 4
-            || (!self.work_control_from.is_empty() && (!self.work || origin.is_some()))
-        {
-            return Err(invalid(
-                "work control delegates require a human conversation with work enabled",
-            ));
-        }
-        for delegate in &mut self.work_control_from {
-            *delegate = hex::encode_upper(parse_id(delegate)?);
         }
         node::parse_route(self.route().as_bytes())?;
         let mut peers = HashSet::new();
@@ -216,7 +202,6 @@ struct AgentContext<F> {
     observer: ObserverProvider,
     identity: LocalIdentity,
     profile: Id,
-    work_runner: Option<tools::Runner>,
     sending_peer: Arc<tokio::sync::Mutex<()>>,
     harness: F,
 }
@@ -241,19 +226,6 @@ where
         }
         conversations.push((conversation, origin));
     }
-    let mut delegates = HashSet::new();
-    for (owner, _) in &conversations {
-        for delegate in &owner.work_control_from {
-            delegates.insert((owner.channel, owner.peer, parse_id(delegate)?));
-        }
-    }
-    for (conversation, origin) in &mut conversations {
-        conversation.forwards_work_commands = origin
-            .is_some_and(|id| delegates.contains(&(conversation.channel, conversation.peer, id)));
-        if conversation.forwards_work_commands && conversation.work {
-            return Err(invalid("a work control delegate cannot also own workers"));
-        }
-    }
     if let Some(policy) = &config.context {
         policy.budget()?;
     }
@@ -267,36 +239,7 @@ where
         }
     };
     harness()?;
-    let work_runner = conversations
-        .iter()
-        .any(|(conversation, _)| conversation.work)
-        .then(|| tools::Runner::load(state, config.work_runner))
-        .transpose()?;
     let identity = LocalIdentity::load_or_create(state)?;
-    let mut work_policies = Vec::new();
-    for (conversation, origin) in &mut conversations {
-        if let Some(runner) = work_runner.as_ref().filter(|_| conversation.work) {
-            let binding = serde_json::to_vec(&(
-                "howl/work-policy/v1",
-                identity.certificate().device_id(),
-                profile,
-                conversation.channel,
-                conversation.peer,
-                origin,
-                &conversation.repository,
-                &conversation.revision,
-                &conversation.work_control_from,
-                runner,
-            ))
-            .map_err(io::Error::other)?;
-            let policy = Id::from(Sha256::digest(binding));
-            conversation.work_policy = Some(policy);
-            work_policies.push(policy);
-        }
-    }
-    node::open_delivery(state, &directory, &identity.certificate())?
-        .recover_work(&work_policies)
-        .map_err(io::Error::other)?;
     ManagedSession::reap_observers(&state.join("ongoing-acp"), &observer)
         .map_err(io::Error::other)?;
     let context = Arc::new(AgentContext {
@@ -305,7 +248,6 @@ where
         observer,
         identity,
         profile,
-        work_runner,
         sending_peer: Default::default(),
         harness,
     });
@@ -345,14 +287,6 @@ where
                 origin,
                 None,
                 true,
-                stopping.clone(),
-            ));
-        }
-        if conversation.work {
-            threads.spawn(tools::serve(
-                context.clone(),
-                conversation.clone(),
-                origin,
                 stopping.clone(),
             ));
         }
@@ -402,8 +336,6 @@ where
     let mut active = None;
     let mut session = None;
     let schedules = conversation.schedules();
-    let delegates =
-        serde_json::to_string(&conversation.work_control_from).map_err(io::Error::other)?;
     let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -468,8 +400,6 @@ where
             delivery.next_ongoing(
                 thread,
                 &schedules,
-                &delegates,
-                conversation.forwards_work_commands,
                 conversation
                     .shared_thread
                     .as_deref()
@@ -485,15 +415,6 @@ where
         let Some(input) = input.map_err(io::Error::other)? else {
             continue;
         };
-        if conversation.work
-            && input.source == OngoingSource::DirectMessage
-            && let Some(reply) = tools::command(&delivery, thread.scope, &input.text)?
-        {
-            delivery
-                .finish_ongoing(input.id, &reply, false)
-                .map_err(io::Error::other)?;
-            continue;
-        }
         if input.source == OngoingSource::DirectMessage
             && input.text.starts_with("/thread ")
             && input.shared.is_none()
@@ -643,11 +564,15 @@ where
                     .map_err(io::Error::other)?;
             let mut harness = (context.harness)()?;
             if (thread.origin.is_none() && conversation.channel_replies.is_some())
-                || (!channel_mode && (conversation.work || !conversation.peers.is_empty()))
+                || (!channel_mode && !conversation.peers.is_empty())
             {
+                let work_thread = authorized(context, conversation, thread.origin)?;
+                if scoped_thread(work_thread, channel_mode).scope != thread.scope {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
                 harness = harness.with_work_tools(WorkTools::new(
                     context.state.clone(),
-                    thread,
+                    work_thread,
                     conversation,
                     context.sending_peer.clone(),
                     channel_mode,

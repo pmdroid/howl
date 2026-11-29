@@ -60,7 +60,7 @@ fn format_prompt(
     let task_guidance = if conversation.channel_replies.is_some()
         && conversation.integration.is_none()
     {
-        " Use task_thread to find or read channel tasks, request a lease, and post progress or completion. Begin work after the task owner confirms the lease."
+        " Use task_thread to read or claim tasks and post progress and results in their threads."
     } else {
         ""
     };
@@ -83,7 +83,7 @@ fn format_prompt(
         .map(|peer| json!({"id": hex::encode(peer.id), "name": peer.name}))
         .collect();
     let mut data = json!({"source":input.source, "input":input.text, "sender":hex::encode(input.sender),
-        "conversation_summary":summary,"earlier_exchanges":history,"available_peers":peers,"work_enabled":conversation.work});
+        "conversation_summary":summary,"earlier_exchanges":history,"available_peers":peers});
     if !recent_channel.is_empty() {
         data["recent_channel"] = json!(recent_channel);
     }

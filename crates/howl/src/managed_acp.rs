@@ -381,29 +381,6 @@ impl ManagedSession {
         Self::direct(root, commit, snapshot, None, pipes).await
     }
 
-    pub(crate) async fn host_work(
-        root: &Path,
-        snapshot: &Snapshot,
-        cwd: PathBuf,
-        pipes: (ChildStdout, ChildStdin),
-    ) -> Result<Self> {
-        let workspace = HostWorkspace {
-            cwd,
-            server: None,
-            editable: false,
-            work: false,
-            local: None,
-        };
-        Self::direct(
-            root,
-            snapshot.commit().to_owned(),
-            snapshot.selection(),
-            Some(workspace),
-            pipes,
-        )
-        .await
-    }
-
     pub async fn local_chat(
         root: &Path,
         cwd: PathBuf,
