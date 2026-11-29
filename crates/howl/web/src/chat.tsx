@@ -6,8 +6,9 @@ import { Textarea } from "./components/ui/textarea";
 
 type Api = <T>(action: string, fields?: Record<string, unknown>) => Promise<T>;
 type Peer = { id: string; name: string | null };
-type Channel = { id: string; name: string; peers: Peer[]; unread: number | null };
-type Overview = { device: string; enrolled: boolean; channels: Channel[] };
+type Channel = { id: string; name: string; peers: Peer[]; unread: number | null; source?: string | null };
+type InviteSource = { id: string; peers: Peer[] };
+type Overview = { device: string; enrolled: boolean; channels: Channel[]; invite_source?: InviteSource | null };
 type Message = { channel: string; cursor: number; message: string; sender: string; text: string; time: number; role: string | null; in_reply_to?: string; integration?: string };
 type Page = { events: Omit<Message, "channel">[]; cursor: number; reply_activity_until: number | null; gap: boolean; more: boolean };
 type TaskState = { status: "ready" } | { status: "claimed"; holder: string; expires_at: number } | { status: "completed"; holder: string };
@@ -166,6 +167,52 @@ function RenameChannel({ name, save, close }: { name: string; save: (name: strin
   </form>;
 }
 
+function CreateChannel({ source, save, close }: { source: InviteSource; save: (name: string, peers: string[], nonce: string) => Promise<void>; close: () => void }) {
+  const [name, setName] = useState("");
+  const [members, setMembers] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const request = useRef<{ draft: string; nonce: string } | null>(null);
+  const options = [...source.peers].sort((a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id));
+  return <form className="chat-create" onSubmit={async event => {
+    event.preventDefault();
+    if (busy || !name.trim() || !members.length) return;
+    setBusy(true);
+    setError("");
+    try {
+      const draft = JSON.stringify([name.trim(), [...members].sort()]);
+      if (request.current?.draft !== draft) request.current = { draft, nonce: crypto.randomUUID().replaceAll("-", "") };
+      await save(name, members, request.current.nonce);
+    } catch (reason) {
+      setError(problem(reason));
+      setBusy(false);
+    }
+  }} onKeyDown={event => { if (event.key === "Escape" && !busy) close(); }}>
+    <label>Channel name<input autoFocus required spellCheck={false} placeholder="release-notes" value={name}
+      disabled={busy} onChange={event => setName(event.target.value)} /></label>
+    <fieldset disabled={busy}>
+      <legend>Agents and devices</legend>
+      {!options.length && <p className="chat-empty">No other eligible devices are available.</p>}
+      <div className="chat-create-members">
+        <label><input type="checkbox" checked disabled /><span>You</span></label>
+        {options.map(person => <label key={person.id} title={person.id}>
+          <input type="checkbox" checked={members.includes(person.id)} onChange={event => {
+            const checked = event.target.checked;
+            setMembers(previous => checked ? [...previous, person.id] : previous.filter(id => id !== person.id));
+          }} />
+          <span>{person.name ?? `Device ${short(person.id)}`}</span>
+          {person.name && options.some(other => other.id !== person.id && other.name === person.name) && <code>{short(person.id)}</code>}
+        </label>)}
+      </div>
+    </fieldset>
+    {error && <p className="chat-error" role="alert">{error}</p>}
+    <div className="chat-create-actions">
+      <Button type="button" variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
+      <Button type="submit" disabled={busy || !name.trim() || !members.length}>{busy ? "Creating…" : "Create channel"}</Button>
+    </div>
+  </form>;
+}
+
 export function Chat({ api }: { api: Api }) {
   const [overviewRevision, setOverviewRevision] = useState(0);
   const overview = usePoll(() => api<Overview>("chat_overview"), "overview", 4000, overviewRevision);
@@ -175,18 +222,21 @@ export function Chat({ api }: { api: Api }) {
   const [activity, setActivity] = useState(true);
   const [pane, setPane] = useState<Pane>();
   const [nav, setNav] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [atLatest, setAtLatest] = useState(true);
   const [seen, setSeen] = useState<Record<string, number>>({});
   const renameButton = useRef<HTMLButtonElement>(null);
+  const createButton = useRef<HTMLButtonElement>(null);
   const end = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const channels = overview?.data?.channels ?? [];
+  const inviteSource = overview?.data?.invite_source;
   const channel = channels.find(item => item.id === channelId) ?? channels[0];
   const peer = channel?.peers.find(item => item.id === peerId);
   const timeline = useTimeline(api, showTasks ? "" : activity ? channels.map(item => item.id).join(",") : channel?.id ?? "", activity ? undefined : peer?.id);
   const messages = timeline?.messages ?? [];
-  const selected = !activity && !showTasks && !peer ? channel : undefined;
+  const selected = !creating && !activity && !showTasks && !peer ? channel : undefined;
   const latest = messages.at(-1)?.cursor ?? 0;
   const tasks = usePoll(() => api<{ channels: TaskGroup[] }>("open_tasks"), showTasks ? "tasks" : "", 2500);
   const thread = usePoll(() => api<{ thread: TaskThread }>("task_thread", {
@@ -235,6 +285,7 @@ export function Chat({ api }: { api: Api }) {
     setPane(undefined);
     setNav(false);
     setRenaming(false);
+    setCreating(false);
     stick.current = true;
     setAtLatest(true);
   }
@@ -266,16 +317,19 @@ export function Chat({ api }: { api: Api }) {
   if (pane?.kind === "message" && !replies.some(item => item.message === pane.root.message)) replies.unshift(pane.root);
   const heading = showTasks ? "Open tasks" : activity ? "Activity" : destination;
 
-  return <main className="chat-shell" data-pane={Boolean(pane)} data-nav={nav} data-activity={activity && !showTasks}>
+  return <main className="chat-shell" data-pane={Boolean(pane) && !creating} data-nav={nav} data-activity={activity && !showTasks}>
     <header className="chat-top">
       <div className="chat-brand"><Button type="button" variant="outline" className="chat-nav-toggle" aria-expanded={nav} onClick={() => setNav(!nav)}>Menu</Button><a href="/">Howl</a></div>
       <a href="/?tools=1" className="chat-tools">Device tools</a>
     </header>
     <aside className="chat-sidebar" aria-label="Conversations">
       <Button type="button" variant="ghost" className="chat-nav-item justify-start" aria-current={activity && !showTasks ? "page" : undefined}
-        onClick={() => { setActivity(true); setShowTasks(false); setPeer(undefined); setPane(undefined); setNav(false); setRenaming(false); stick.current = true; }}>Activity</Button>
-      <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav justify-between" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); setRenaming(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
-      <h2>Channels</h2>
+        onClick={() => { setActivity(true); setShowTasks(false); setPeer(undefined); setPane(undefined); setNav(false); setRenaming(false); setCreating(false); stick.current = true; }}>Activity</Button>
+      <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav justify-between" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); setRenaming(false); setCreating(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
+      <div className="chat-channel-heading"><h2>Channels</h2>
+        {inviteSource && <Button ref={createButton} type="button" variant="ghost" size="icon-sm"
+          aria-label="New channel" aria-expanded={creating} title="New channel" onClick={() => { setCreating(!creating); setNav(false); }}>+</Button>}
+      </div>
       <nav aria-label="Channels">{channels.map(item => {
         const unread = (item.unread ?? 0) > (seen[item.id] ?? 0);
         return <Button type="button" variant="ghost" className="chat-nav-item chat-channel justify-between" key={item.id}
@@ -287,10 +341,21 @@ export function Chat({ api }: { api: Api }) {
       })}</nav>
       {Boolean(channel?.peers.length) && <><h2>Direct messages</h2><nav aria-label="Direct messages">
         {channel?.peers.map(person => <Button type="button" variant="ghost" className="chat-nav-item justify-start" key={person.id} aria-current={!activity && !showTasks && peer?.id === person.id ? "page" : undefined}
-          onClick={() => select(channel.id, person.id)}>{name(person.id)}</Button>)}
+          onClick={() => select(channel.source ?? channel.id, person.id)}>{name(person.id)}</Button>)}
       </nav></>}
     </aside>
-    <section className="chat-main" aria-label={heading}>
+    {creating && inviteSource ? <section className="chat-main" aria-label="Create channel">
+      <header className="chat-heading"><h1>Create channel</h1></header>
+      <CreateChannel source={inviteSource} key={inviteSource.id} close={() => {
+        setCreating(false);
+        if (window.matchMedia("(max-width: 820px)").matches) setNav(true);
+        requestAnimationFrame(() => createButton.current?.focus());
+      }} save={async (name, peers, nonce) => {
+        const created = await api<{ id: string }>("chat_create", { source: inviteSource.id, name, peers, nonce });
+        select(created.id);
+        setOverviewRevision(version => version + 1);
+      }} />
+    </section> : <section className="chat-main" aria-label={heading}>
       <header className="chat-heading"><h1>{heading}</h1>
         {!activity && !showTasks && peer && timeline?.working && <span role="status" className="chat-working">Working</span>}
         {selected && <Button ref={renameButton} type="button" variant="outline" aria-expanded={renaming}
@@ -340,8 +405,8 @@ export function Chat({ api }: { api: Api }) {
           }
         }} />
       </>}
-    </section>
-    {pane && <aside className="chat-pane" aria-label={pane.kind === "task" ? "Task thread" : "Message thread"}>
+    </section>}
+    {!creating && pane && <aside className="chat-pane" aria-label={pane.kind === "task" ? "Task thread" : "Message thread"}>
       <header><h2>{pane.kind === "task" ? "Task thread" : "Thread"}</h2><Button type="button" variant="outline" onClick={() => setPane(undefined)}>Close</Button></header>
       <div className="chat-pane-body">
         {pane.kind === "task" ? task ? <>

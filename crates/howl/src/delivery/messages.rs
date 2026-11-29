@@ -313,11 +313,10 @@ pub(super) fn record_outbound(
     recipient: Option<Device>,
     now: u64,
     body: Body<&str>,
-    has_channel_name: bool,
+    chat_kind: u8,
 ) -> Result<i64> {
     let (kind, target, text) = match &body {
-        Body::Chat(text) if has_channel_name => (7, None, *text),
-        Body::Chat(text) => (1, None, *text),
+        Body::Chat(text) => (chat_kind, None, *text),
         Body::AgentReply(reply) => (3, None, reply.text),
         Body::Wake { session, text } => (4, Some(session), *text),
         Body::CancelWake { .. } | Body::ReplyActivity { .. } => return Err(Error::InvalidFrame),

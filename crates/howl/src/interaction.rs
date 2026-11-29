@@ -5,7 +5,7 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Serialize;
 
 use crate::{
-    channel::Channel,
+    channel::{Channel, member},
     delivery::{ChannelEvent, ChannelMessage, DeliveryStore, Device},
     enrollment::{ChannelPermission, profile::Profile},
     identity::LocalIdentity,
@@ -248,17 +248,15 @@ impl<'a> LocalInteraction<'a> {
         let mut channels = Vec::new();
         for entry in fs::read_dir(self.state)? {
             let name = entry?.file_name();
-            let mut id = [0; 32];
-            let Some(encoded) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix("roster-"))
-                .and_then(|name| name.strip_suffix("-0000"))
-            else {
+            let Some(name) = name.to_str() else {
                 continue;
             };
-            if hex::decode_to_slice(encoded, &mut id).is_err() {
+            let Some(id) = member::file_id(name).or_else(|| {
+                let encoded = name.strip_prefix("roster-")?.strip_suffix("-0000")?;
+                hex::decode(encoded).ok()?.try_into().ok()
+            }) else {
                 continue;
-            }
+            };
             let roster = match self.authorize(id, ChannelPermission::Receive) {
                 Ok(roster) => roster,
                 Err(error)

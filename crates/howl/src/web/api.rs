@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::Web;
 use crate::{
-    channel::{Channel, MAX_MANIFEST_LEN},
+    channel::{Channel, MAX_MANIFEST_LEN, member},
     delivery::ChannelName,
     enrollment::ChannelPermission,
     identity::{LocalIdentity, PeerCertificate, PeerTrust, StateDirectory},
@@ -31,6 +31,12 @@ use crate::{
 pub(super) enum Command {
     Overview,
     ChatOverview,
+    ChatCreate {
+        source: String,
+        nonce: String,
+        name: String,
+        peers: Vec<String>,
+    },
     ChatEvents {
         channel: String,
         peer: Option<String>,
@@ -310,6 +316,25 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
     match input {
         Command::Overview => overview(state, &identity),
         Command::ChatOverview => chat_overview(state, &identity, &interaction),
+        Command::ChatCreate {
+            source,
+            nonce,
+            name,
+            peers,
+        } => {
+            interaction.require_enrolled()?;
+            let mut request = [0; 16];
+            hex::decode_to_slice(nonce, &mut request)
+                .map_err(|_| invalid("invalid channel creation request"))?;
+            let peers = peers
+                .iter()
+                .map(|peer| id(peer))
+                .collect::<io::Result<Vec<_>>>()?;
+            let name = ChannelName::validate(&name)?;
+            let channel =
+                node::create_member_channel(state, &identity, id(&source)?, name, request, &peers)?;
+            Ok(json!({ "id": hex::encode(channel.id()), "name": name }))
+        }
         Command::ChatRead { channel, through } => {
             let channel = id(&channel)?;
             interaction.require_enrolled()?;
@@ -453,23 +478,31 @@ fn chat_overview(
     let device = interaction.device()?;
     let encoded = hex::encode(device.id);
     if !device.enrolled {
-        return Ok(json!({"device": encoded, "enrolled": false, "channels": []}));
+        return Ok(
+            json!({"device": encoded, "enrolled": false, "channels": [], "invite_source": null}),
+        );
     }
     let names = peer_names::load(state);
     let directory = StateDirectory::open(state)?;
     let home_channel = directory.read_bounded("hosted-network", 32).ok();
     let delivery = node::open_delivery(state, &directory, &identity.certificate())?;
+    let mut invite_source: Option<(usize, bool, Value)> = None;
     let channels = interaction
         .channels()?
         .into_iter()
         .map(|channel| {
             let id = hex::encode(channel.id);
+            let roster = Channel::load(state, identity, &channel.id)?;
+            let parent = member::details(&roster);
+            let initial = parent.map(|(_, _, name)| name);
             let name = delivery
                 .channel_name(channel.id)
                 .map_err(io::Error::other)?
                 .map(|change| change.name)
                 .unwrap_or_else(|| {
-                    if home_channel.as_deref() == Some(channel.id.as_slice()) {
+                    if let Some(name) = initial {
+                        name.to_owned()
+                    } else if home_channel.as_deref() == Some(channel.id.as_slice()) {
                         "general".to_owned()
                     } else {
                         format!("channel-{}", &id[..8])
@@ -486,10 +519,34 @@ fn chat_overview(
                     json!({"id": id, "name": names.get(&id)})
                 })
                 .collect();
-            Ok(json!({"id": id, "name": name, "peers": peers, "unread": unread}))
+            if roster.allows(&device.id, ChannelPermission::Send) {
+                let eligible: Vec<_> = roster
+                    .members()
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.device_id() != &device.id
+                            && roster.allows(candidate.device_id(), ChannelPermission::Receive)
+                    })
+                    .map(|candidate| {
+                        let id = hex::encode(candidate.device_id());
+                        json!({"id": id, "name": names.get(&id)})
+                    })
+                    .collect();
+                let priority = (eligible.len(), initial.is_none());
+                if invite_source
+                    .as_ref()
+                    .is_none_or(|(count, authority, _)| priority > (*count, *authority))
+                {
+                    invite_source =
+                        Some((priority.0, priority.1, json!({"id": id, "peers": eligible})));
+                }
+            }
+            Ok(json!({"id": id, "name": name, "peers": peers, "unread": unread, "source": parent.map(|(id, _, _)| hex::encode(id))}))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    Ok(json!({"device": encoded, "enrolled": true, "channels": channels}))
+    Ok(
+        json!({"device": encoded, "enrolled": true, "channels": channels, "invite_source": invite_source.map(|(_, _, source)| source)}),
+    )
 }
 
 fn overview(state: &Path, identity: &LocalIdentity) -> io::Result<Value> {

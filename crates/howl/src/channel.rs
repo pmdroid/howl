@@ -1,3 +1,5 @@
+pub(crate) mod member;
+
 use std::{io, path::Path};
 
 use howl_envelope::MAX_RECIPIENTS as MAX_MEMBERS;
@@ -99,6 +101,9 @@ impl Channel {
 
     pub fn load(state: &Path, local: &LocalIdentity, id: &[u8; 32]) -> io::Result<Self> {
         if let Some(profile) = Profile::load(state, &local.certificate())? {
+            if let Some(channel) = member::load(state, local, id, &profile)? {
+                return Ok(channel);
+            }
             return Self::load_enrolled(state, local, id, profile);
         }
         Self::load_manual(state, local, id)
@@ -123,7 +128,10 @@ impl Channel {
         local: &LocalIdentity,
         id: &[u8; 32],
     ) -> io::Result<bool> {
-        if Profile::account(state)?.is_some() && RosterStore::open(state, *id)?.has_history()? {
+        if Profile::account(state)?.is_some()
+            && (state.join(member::filename(id)).try_exists()?
+                || RosterStore::open(state, *id)?.has_history()?)
+        {
             return Ok(true);
         }
         Self::load_manual(state, local, id)?;
@@ -198,9 +206,11 @@ impl Channel {
     }
 
     pub fn allows(&self, device: &[u8; 32], permission: ChannelPermission) -> bool {
-        self.members
-            .iter()
-            .any(|member| member.device_id() == device)
+        !(permission == ChannelPermission::Wake && member::is_member_channel(self))
+            && self
+                .members
+                .iter()
+                .any(|member| member.device_id() == device)
             && self.roster.as_ref().is_none_or(|roster| {
                 roster
                     .members()

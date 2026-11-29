@@ -23,7 +23,7 @@ use tokio::{
 };
 
 use crate::{
-    channel::Channel,
+    channel::{Channel, member},
     delivery::{
         ChannelReplies, DeliveryStore, Id, OngoingInput, OngoingSchedule, OngoingSource,
         OngoingThread, SharedThread,
@@ -71,6 +71,8 @@ struct Conversation {
     peers: Vec<AgentPeer>,
     #[serde(default)]
     schedules: Vec<Schedule>,
+    #[serde(skip)]
+    member_channel: Option<Id>,
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -253,6 +255,7 @@ where
     });
     let (stop, stopping) = watch::channel(false);
     let mut threads = JoinSet::new();
+    let mut public_channels = BTreeMap::new();
     let shared_groups: Vec<_> = conversations
         .iter()
         .map(|(conversation, _)| {
@@ -281,6 +284,9 @@ where
     for ((conversation, origin), group) in conversations.into_iter().zip(shared_groups) {
         let conversation = Arc::new(conversation);
         if conversation.channel_replies.is_some() {
+            public_channels
+                .entry((conversation.channel, conversation.peer))
+                .or_insert_with(|| conversation.clone());
             threads.spawn(run(
                 context.clone(),
                 conversation.clone(),
@@ -299,10 +305,43 @@ where
             stopping.clone(),
         ));
     }
-    let outcome = tokio::select! {
-        signal = tokio::signal::ctrl_c() => signal,
-        thread = threads.join_next() => thread.ok_or_else(|| io::Error::other("agent runner stopped"))?
-            .map_err(io::Error::other)?,
+    let mut discover = interval(Duration::from_secs(4));
+    discover.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let outcome = loop {
+        tokio::select! {
+            signal = tokio::signal::ctrl_c() => break signal,
+            thread = threads.join_next() => break thread.ok_or_else(|| io::Error::other("agent runner stopped"))?
+                .map_err(io::Error::other)?,
+            _ = discover.tick(), if !public_channels.is_empty() => {
+                for channel in member::ids(&context.state)? {
+                    if public_channels.range((channel, [0; 32])..=(channel, [u8::MAX; 32])).next().is_some() {
+                        continue;
+                    }
+                    let Ok(roster) = Channel::load(&context.state, &context.identity, &channel) else {
+                        continue;
+                    };
+                    let Some((source, creator, _)) = member::details(&roster) else { continue };
+                    let Some(parent) = public_channels.get(&(source, creator)) else { continue };
+                    let conversation = Arc::new(Conversation {
+                        channel,
+                        peer: *context.identity.certificate().device_id(),
+                        integration: None,
+                        shared_thread: None,
+                        channel_replies: parent.channel_replies.clone(),
+                        route: None,
+                        repository: parent.repository.clone(),
+                        revision: parent.revision.clone(),
+                        _retired_work: None,
+                        _retired_work_controls: None,
+                        peers: Vec::new(),
+                        schedules: Vec::new(),
+                        member_channel: Some(creator),
+                    });
+                    public_channels.insert((channel, creator), conversation.clone());
+                    threads.spawn(run(context.clone(), conversation, None, None, true, stopping.clone()));
+                }
+            }
+        }
     };
     stop.send_replace(true);
     let _ = timeout(Duration::from_secs(8), async {
@@ -363,7 +402,9 @@ where
         if active != Some(thread.scope) {
             close(&mut session).await;
             stop_turns(&cancel_turns, &mut turns).await?;
-            delivery.prepare_thread(thread).map_err(io::Error::other)?;
+            delivery
+                .prepare_thread(thread, conversation.member_channel.is_some())
+                .map_err(io::Error::other)?;
             active = Some(thread.scope);
         }
         if let Some(publication) = delivery
@@ -395,7 +436,22 @@ where
         });
         let now = i64::try_from(node::unix_time()?).map_err(io::Error::other)?;
         let input = if let Some(rules) = channel_rules {
-            delivery.next_channel_turn(thread, rules)
+            let members = if conversation.member_channel.is_some() {
+                let Ok(roster) = Channel::load(&context.state, &context.identity, &thread.channel)
+                else {
+                    continue;
+                };
+                Some(
+                    roster
+                        .members()
+                        .iter()
+                        .map(|peer| *peer.device_id())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            delivery.next_channel_turn(thread, rules, members.as_deref())
         } else {
             delivery.next_ongoing(
                 thread,
@@ -509,7 +565,14 @@ fn authorized<F>(
             ));
         }
     }
-    let peer = PeerTrust::open(&context.state)?.pinned(&conversation.peer)?;
+    let peer = if let Some(creator) = conversation.member_channel {
+        if !roster.allows(&creator, ChannelPermission::Send) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        local
+    } else {
+        PeerTrust::open(&context.state)?.pinned(&conversation.peer)?
+    };
     let peer = node::device_for(&context.state, &peer)?;
     let epoch = roster.epoch();
     let scope = Sha256::new()

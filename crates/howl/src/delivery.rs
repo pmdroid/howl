@@ -37,7 +37,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::discovery::RouteHint;
+use crate::{channel::member, discovery::RouteHint};
 
 pub type Id = [u8; 32];
 
@@ -671,7 +671,14 @@ impl DeliveryStore {
                 _ => None,
             };
             let name = channel_text.and_then(|text| ChannelName::decode(text, now));
-            let cursor = messages::record_outbound(&tx, row, recipient, now, body, name.is_some())?;
+            let chat_kind = if name.is_some() {
+                7
+            } else if channel_text.is_some_and(member::is_invitation) {
+                8
+            } else {
+                1
+            };
+            let cursor = messages::record_outbound(&tx, row, recipient, now, body, chat_kind)?;
             if let Some(scope) = approved.and_then(|approval| approval.conversation_scope)
                 && let Some(wake_cursor) = reply_cursor
             {
@@ -685,7 +692,9 @@ impl DeliveryStore {
                 messages::record_integration(&tx, cursor, integration.actor)?;
             } else if let Some(name) = name {
                 channel_names::record(&tx, frame.stream.channel, frame.epoch, &name)?;
-            } else if let Some(text) = channel_text {
+            } else if chat_kind == 1
+                && let Some(text) = channel_text
+            {
                 tasks::record(&tx, cursor, frame.message, text)?;
             }
         }
@@ -1028,7 +1037,17 @@ impl DeliveryStore {
             } else {
                 None
             };
-            let kind = if name.is_some() { 7 } else { kind };
+            let kind = if name.is_some() {
+                7
+            } else if kind == 1
+                && recipient.is_none()
+                && integration.is_none()
+                && member::is_invitation(body)
+            {
+                8
+            } else {
+                kind
+            };
             tx.execute(
                 "INSERT INTO inbox (stream, message, sequence, epoch, received, expires, digest, frame, kind, target, body)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
