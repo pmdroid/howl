@@ -22,9 +22,31 @@
       <p>Sign in to create your Howl network or manage the devices that can join it.</p>
       <a class="primary button" href="/login/github">Sign in with GitHub</a>
     </section>
+    <section id="link-choice" hidden>
+      <form id="connect-device" class="invite-form">
+        <label for="join-code">Team invite code</label>
+        <input id="join-code" aria-describedby="join-help" autocomplete="off" spellcheck="false" maxlength="64">
+        <p id="join-help">Paste a teammate’s invite code, or leave this field blank to join your own network.</p>
+        <button class="primary">Continue</button>
+      </form>
+    </section>
     <div id="dashboard" hidden>
       <dl id="network"><dt>Network ID</dt><dd><code></code></dd></dl>
       <p id="transfer" hidden></p>
+      <section id="team" hidden>
+        <h2>Invite a teammate</h2>
+        <form id="invite-form" class="invite-form">
+          <label for="invite-login">GitHub username</label>
+          <input id="invite-login" placeholder="@username" autocomplete="off" spellcheck="false" maxlength="40" required>
+          <button class="primary">Create invite code</button>
+        </form>
+        <div id="invite-result" class="invite-form" hidden>
+          <label for="invite-code">Invite code</label>
+          <input id="invite-code" readonly autocomplete="off" spellcheck="false">
+          <p id="invite-help"></p>
+          <button id="copy-invite" type="button">Copy code</button>
+        </div>
+      </section>
       <section id="requests">
         <div class="section-heading">
           <h2>Pending requests</h2>
@@ -44,6 +66,7 @@
     <template id="device">
       <li>
         <h3><a class="device-name" dir="auto"></a></h3>
+        <p class="github-login"></p>
         <dl>
           <dt>Fingerprint</dt><dd class="fingerprint"><code></code></dd>
           <dt>Device ID</dt><dd class="device-id"><code></code></dd>
