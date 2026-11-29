@@ -1434,10 +1434,11 @@ mod integration_tests {
 
         let mut rules = crate::delivery::ChannelReplies {
             mention: "codex".into(),
-            default: false,
+            broadcast: false,
         };
         let ask = worker.next_channel_turn(public, &rules).unwrap().unwrap();
         assert_eq!(ask.text, "a channel question");
+        assert!(ask.source == crate::delivery::OngoingSource::ChannelMessage);
         assert!(
             worker
                 .ongoing_history(public.scope, ask.id, None)
@@ -1473,22 +1474,24 @@ mod integration_tests {
             matches!(&events.last().unwrap().message.body, Body::AgentReply(reply) if reply.text == "public answer")
         );
 
-        rules.default = true;
-        queue_frame(
-            &client,
-            &human,
-            &mut sender,
-            Destination {
-                channel: thread.channel,
-                peer: None,
-                route: None,
-                integration: None,
-            },
-            Body::Chat("another plain post"),
-            0,
-            None,
-        )
-        .unwrap();
+        rules.broadcast = true;
+        for body in [":ask @other a different agent", "@codex here's a broadcast"] {
+            queue_frame(
+                &client,
+                &human,
+                &mut sender,
+                Destination {
+                    channel: thread.channel,
+                    peer: None,
+                    route: None,
+                    integration: None,
+                },
+                Body::Chat(body),
+                0,
+                None,
+            )
+            .unwrap();
+        }
         for frame in sender
             .claim_due(Some(thread.channel), unix_time().unwrap(), 12)
             .unwrap()
@@ -1504,13 +1507,34 @@ mod integration_tests {
             )
             .unwrap();
         }
-        assert_eq!(
+        let post = worker.next_channel_turn(public, &rules).unwrap().unwrap();
+        assert_eq!(post.text, "@codex here's a broadcast");
+        assert!(post.source == crate::delivery::OngoingSource::BroadcastMessage);
+        worker.finish_ongoing(post.id, "", true).unwrap();
+        assert!(worker.pending_ongoing(public.scope).unwrap().is_none());
+        let history = worker
+            .ongoing_history(public.scope, i64::MAX, None)
+            .unwrap();
+        let declined = history.last().unwrap();
+        assert_eq!(declined.input, post.text);
+        assert_eq!(declined.reply.as_deref(), Some(""));
+        assert!(worker.next_channel_turn(public, &rules).unwrap().is_none());
+        assert!(
             worker
-                .next_channel_turn(public, &rules)
+                .next_ongoing(
+                    thread,
+                    &[],
+                    "[]",
+                    false,
+                    Some(crate::delivery::SharedThread {
+                        name: "codex",
+                        id: [13; 32],
+                        channel_mentions: false,
+                    }),
+                    unix_time().unwrap() as i64,
+                )
                 .unwrap()
-                .unwrap()
-                .text,
-            "another plain post"
+                .is_none()
         );
     }
 

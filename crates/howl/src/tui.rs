@@ -1485,7 +1485,7 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
         "Working…".into()
     } else if app.draft.is_empty() {
         match app.conversation() {
-            Some((_, None)) => "Channel chat · :ask @name for a reply here".into(),
+            Some((_, None)) => "Channel chat · :ask @name to address one agent".into(),
             Some((_, Some(_))) => "Type a direct message · Enter to send".into(),
             None => "Join a channel to start chatting".into(),
         }

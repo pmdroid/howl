@@ -37,9 +37,23 @@ pub(crate) struct Input {
 pub(crate) enum Source {
     DirectMessage,
     ChannelMessage,
+    BroadcastMessage,
     Schedule,
     WorkResult,
     PeerReply,
+}
+
+impl Source {
+    pub(crate) fn in_channel(self) -> bool {
+        matches!(self, Self::ChannelMessage | Self::BroadcastMessage)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SharedThread<'a> {
+    pub name: &'a str,
+    pub id: Id,
+    pub channel_mentions: bool,
 }
 
 #[derive(Deserialize)]
@@ -47,7 +61,7 @@ pub(crate) enum Source {
 pub(crate) struct ChannelReplies {
     pub mention: String,
     #[serde(default)]
-    pub default: bool,
+    pub broadcast: bool,
 }
 
 #[derive(Clone)]
@@ -105,7 +119,9 @@ impl DeliveryStore {
             ],
         )?;
         self.connection.execute(
-            "UPDATE ongoing_turns SET finished = 1, input = '', result = 'Agent turn interrupted. Send another message to continue.'
+            "UPDATE ongoing_turns SET finished = 1, input = '', result = CASE
+                 WHEN EXISTS (SELECT 1 FROM ongoing_channel_turns WHERE turn = ongoing_turns.id) THEN ''
+                 ELSE 'Agent turn interrupted. Send another message to continue.' END
              WHERE scope = ?1 AND finished = 0",
             [thread.scope],
         )?;
@@ -118,7 +134,7 @@ impl DeliveryStore {
         schedules: &[Schedule],
         work_control_from: &str,
         forwards_work_commands: bool,
-        shared_thread: Option<(&str, Id)>,
+        shared_thread: Option<SharedThread<'_>>,
         now: i64,
     ) -> Result<Option<Input>> {
         let tx = self
@@ -138,7 +154,7 @@ impl DeliveryStore {
              JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 0 AND e.recipient = ?2
              WHERE p.scope = ?1 AND substr(i.stream, 1, 32) = ?3 AND substr(i.stream, 65, 32) = p.peer
                  AND i.epoch = ?4 AND p.expires > ?5 AND (c.shared IS NULL OR c.shared = ?6)
-             ORDER BY i.id LIMIT 1", params![thread.scope, self.local.encode(), thread.channel, thread.epoch.to_be_bytes(), now,shared_thread.map(|(_,id)|id)],
+             ORDER BY i.id LIMIT 1", params![thread.scope, self.local.encode(), thread.channel, thread.epoch.to_be_bytes(), now,shared_thread.map(|shared| shared.id)],
             |row| Ok((row.get::<_, Id>(0)?, row.get::<_, Id>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, Option<Id>>(4)?, row.get::<_, Id>(5)?, row.get::<_, Option<String>>(6)?)),
         ).optional()?;
         let mut due = None;
@@ -210,7 +226,7 @@ impl DeliveryStore {
                        ELSE g.actor IS ?6 END
                    AND i.id > (SELECT cursor FROM ongoing_threads WHERE scope = ?1)
                  ORDER BY i.id LIMIT 1",
-                params![thread.scope, self.local.encode(), thread.channel, thread.peer.encode(), thread.epoch.to_be_bytes(), thread.origin, work_control_from, shared_thread.map(|(name,_)| format!("@{name} ")), forwards_work_commands],
+                params![thread.scope, self.local.encode(), thread.channel, thread.peer.encode(), thread.epoch.to_be_bytes(), thread.origin, work_control_from, shared_thread.filter(|shared| shared.channel_mentions).map(|shared| format!("@{} ", shared.name)), forwards_work_commands],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Id>(1)?, row.get::<_, String>(2)?,row.get::<_,bool>(3)?)),
             ).optional()?;
             if let Some((cursor, source, text, channel_post)) = message {
@@ -219,7 +235,7 @@ impl DeliveryStore {
                     params![thread.scope, cursor],
                 )?;
                 if channel_post {
-                    shared = shared_thread.map(|(_, id)| id);
+                    shared = shared_thread.map(|shared| shared.id);
                 } else if thread.origin.is_none() {
                     reply_activity = Some(source);
                 }
@@ -235,13 +251,15 @@ impl DeliveryStore {
             )?;
             let id = tx.last_insert_rowid();
             if source == Source::DirectMessage
-                && let Some((name, context)) = shared_thread
+                && let Some(context) = shared_thread
                 && text
                     .strip_prefix("/thread ")
                     .and_then(|body| body.split_once(' '))
-                    .is_some_and(|(topic, question)| topic == name && !question.trim().is_empty())
+                    .is_some_and(|(topic, question)| {
+                        topic == context.name && !question.trim().is_empty()
+                    })
             {
-                shared = Some(context);
+                shared = Some(context.id);
             }
             tx.execute(
                 "INSERT INTO ongoing_turn_context (turn, shared, parent, sender) VALUES (?1, ?2, ?3, ?4)",
@@ -292,15 +310,19 @@ impl DeliveryStore {
                AND i.epoch = ?3 AND i.kind = 1 AND g.actor IS NULL
                AND i.id > (SELECT cursor FROM ongoing_threads WHERE scope = ?4)
                AND ((substr(trim(i.body), 1, length(?5)) = ?5 AND length(trim(i.body)) > length(?5))
-                    OR (?6 AND substr(ltrim(i.body, char(9) || char(10) || char(13) || ' '), 1, 1) NOT IN ('', '@', ':', '/')))
+                    OR (?6 AND length(trim(i.body, char(9) || char(10) || char(13) || ' ')) > 0
+                           AND trim(i.body) NOT GLOB ':ask @*'))
              ORDER BY i.id LIMIT 1",
-            params![thread.channel, thread.peer.encode(), thread.epoch.to_be_bytes(), thread.scope, prefix, rules.default],
+            params![thread.channel, thread.peer.encode(), thread.epoch.to_be_bytes(), thread.scope, prefix, rules.broadcast],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Id>(1)?, row.get::<_, String>(2)?)),
         ).optional()?;
         let Some((cursor, source, body)) = message else {
             return Ok(None);
         };
-        let text = body.strip_prefix(&prefix).unwrap_or(&body).to_owned();
+        let (text, source_kind) = match body.strip_prefix(&prefix) {
+            Some(text) => (text, Source::ChannelMessage),
+            None => (body.as_str(), Source::BroadcastMessage),
+        };
         tx.execute(
             "UPDATE ongoing_threads SET cursor = ?2 WHERE scope = ?1",
             params![thread.scope, cursor],
@@ -317,8 +339,8 @@ impl DeliveryStore {
             id,
             shared: None,
             sender: thread.peer.device,
-            source: Source::ChannelMessage,
-            text,
+            source: source_kind,
+            text: text.to_owned(),
             reply_activity: None,
         }))
     }
@@ -404,7 +426,7 @@ impl DeliveryStore {
 
     pub(crate) fn pending_ongoing(&self, scope: Id) -> Result<Option<Publication>> {
         Ok(self.connection.query_row(
-            "SELECT t.id, coalesce(p.source,t.source), t.result, EXISTS(SELECT 1 FROM ongoing_channel_turns WHERE turn=t.id) FROM ongoing_turns t LEFT JOIN ongoing_turn_context c ON c.turn=t.id LEFT JOIN ongoing_turns p ON p.id=c.parent WHERE t.scope = ?1 AND t.sent IS NULL AND t.result IS NOT NULL ORDER BY t.id LIMIT 1",
+            "SELECT t.id, coalesce(p.source,t.source), t.result, EXISTS(SELECT 1 FROM ongoing_channel_turns WHERE turn=t.id) FROM ongoing_turns t LEFT JOIN ongoing_turn_context c ON c.turn=t.id LEFT JOIN ongoing_turns p ON p.id=c.parent WHERE t.scope = ?1 AND t.sent IS NULL AND t.result <> '' ORDER BY t.id LIMIT 1",
             [scope],
             |row| Ok(Publication { id: row.get(0)?, source: row.get(1)?, result: row.get(2)?, in_channel: row.get(3)? }),
         ).optional()?)
@@ -954,12 +976,34 @@ mod tests {
                 .unwrap();
             assert!(
                 store
-                    .next_ongoing(thread, &[], "[]", false, Some(("changed", [9; 32])), 50)
+                    .next_ongoing(
+                        thread,
+                        &[],
+                        "[]",
+                        false,
+                        Some(SharedThread {
+                            name: "changed",
+                            id: [9; 32],
+                            channel_mentions: false
+                        }),
+                        50,
+                    )
                     .unwrap()
                     .is_none()
             );
             let input = store
-                .next_ongoing(thread, &[], "[]", false, Some(("review", shared)), 50)
+                .next_ongoing(
+                    thread,
+                    &[],
+                    "[]",
+                    false,
+                    Some(SharedThread {
+                        name: "review",
+                        id: shared,
+                        channel_mentions: false,
+                    }),
+                    50,
+                )
                 .unwrap()
                 .unwrap();
             assert_eq!(input.sender, peer);

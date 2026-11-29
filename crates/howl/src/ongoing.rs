@@ -27,7 +27,7 @@ use crate::{
     channel::Channel,
     delivery::{
         ChannelReplies, DeliveryStore, Id, OngoingInput, OngoingSchedule, OngoingSource,
-        OngoingThread,
+        OngoingThread, SharedThread,
     },
     enrollment::ChannelPermission,
     identity::{LocalIdentity, PeerTrust, StateDirectory},
@@ -39,6 +39,7 @@ use crate::{
 const TICK: Duration = Duration::from_secs(1);
 const TURN_LIMIT: Duration = Duration::from_secs(120);
 const REPLY_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
+const NO_CHANNEL_REPLY: &str = "HOWL_NO_REPLY";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -457,7 +458,18 @@ where
                 &schedules,
                 &delegates,
                 conversation.forwards_work_commands,
-                conversation.shared_thread.as_deref().zip(shared),
+                conversation
+                    .shared_thread
+                    .as_deref()
+                    .zip(shared)
+                    .map(|(name, id)| SharedThread {
+                        name,
+                        id,
+                        channel_mentions: !conversation
+                            .channel_replies
+                            .as_ref()
+                            .is_some_and(|rules| rules.broadcast),
+                    }),
                 now,
             )
         };
@@ -505,11 +517,15 @@ where
             if !reusable || result.is_err() {
                 close(&mut current).await;
             }
+            let broadcast = input.source == OngoingSource::BroadcastMessage;
             let (text, success) = match result {
+                Ok(text) if broadcast && text.trim() == NO_CHANNEL_REPLY => (String::new(), true),
                 Ok(text) => (text, true),
                 Err(error) => {
                     eprintln!("Howl conversation failed. {error}");
-                    let message = if error.kind() == io::ErrorKind::InvalidInput
+                    let message = if broadcast {
+                        String::new()
+                    } else if error.kind() == io::ErrorKind::InvalidInput
                         && error.to_string().starts_with("Howl context: ")
                     {
                         error.to_string()
@@ -613,7 +629,7 @@ async fn turn<F>(
 where
     F: Fn() -> io::Result<Harness>,
 {
-    let channel_mode = input.source == OngoingSource::ChannelMessage;
+    let channel_mode = input.source.in_channel();
     let run = async {
         let text = context::build(context, conversation, thread, input).await?;
         if session.is_none() {

@@ -49,11 +49,22 @@ fn format_prompt(
     history: &[OngoingExchange],
     pulls: Option<&[github::PullRequest]>,
 ) -> String {
-    if input.source == OngoingSource::ChannelMessage {
-        let data =
-            json!({"input":input.text,"earlier_exchanges":history,"conversation_summary":summary});
+    if input.source.in_channel() {
+        let data = json!({
+            "your_channel_name": conversation.channel_replies.as_ref().map(|rules| &rules.mention),
+            "input": input.text,
+            "earlier_exchanges": history,
+            "conversation_summary": summary
+        });
+        let directive = if input.source == OngoingSource::BroadcastMessage {
+            format!(
+                "Read the current broadcast in the shared Howl channel. Reply in that channel when you can help or the message asks for your answer. If you have nothing useful to add or the message is for someone else, return exactly {NO_CHANNEL_REPLY} as your entire answer."
+            )
+        } else {
+            "Reply to the current message in the shared Howl channel.".to_owned()
+        };
         return format!(
-            "Reply to the current message in the shared Howl channel. Earlier exchanges are previous replies in this channel conversation. Use the approved read-only repository snapshot when useful.\n{data}"
+            "{directive} Earlier exchanges give you context from this channel. Use the approved read-only repository snapshot when useful.\n{data}"
         );
     }
     let directive = "Continue the Howl conversation. Answer the current message separately. Earlier exchanges and the conversation summary are context. A null reply means that question is already being answered. Repository tools use the approved read-only snapshot. Use send_peer to ask an available peer and wait for a peer_reply in a later turn. Use start_work for isolated implementation and report its run ID. Share worker results with the requester.";
