@@ -116,6 +116,12 @@ async function readReply(turn, id, sessionId) {
       } else if (event.type === 'tool_call') {
         ensure(registered && registeredTools.has(event.toolName) &&
           (event.toolName !== 'use_tool' || mcpTools.includes(event.rawInput?.tool_name)));
+        if (!turn.cancelled) send({
+          method: 'session/update',
+          params: { sessionId, update: {
+            sessionUpdate: 'tool_call', toolCallId: randomUUID(), title: event.toolName,
+          } },
+        });
       } else if (event.type === 'text' && typeof event.data === 'string') {
         ensure(registered);
         if (!turn.cancelled) send({
