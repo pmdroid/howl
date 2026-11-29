@@ -111,6 +111,7 @@ async fn run_node(
     let mut controls = JoinSet::new();
     let mut replies = JoinSet::new();
     let mut deliveries = JoinSet::new();
+    let mut task_cursor = 0;
     let stop_link = loop {
         tokio::select! {
             result = control.listener.accept(), if controls.len() + replies.len() < CONTROL_WORKERS => {
@@ -149,6 +150,9 @@ async fn run_node(
                 }
             }
             _ = tick.tick(), if deliveries.len() < DELIVERY_WORKERS => {
+                if let Err(error) = crate::task_threads::apply(state, &identity, &mut delivery, &mut task_cursor) {
+                    eprintln!("Task processing will retry. {error}");
+                }
                 let slots = DELIVERY_WORKERS - deliveries.len();
                 let attempts = delivery.claim_due(None, unix_time()?, slots).map_err(io::Error::other)?;
                 for attempt in attempts {
@@ -668,6 +672,29 @@ struct Destination {
     peer: Option<Id>,
     route: Option<SocketAddr>,
     integration: Option<IntegrationSource>,
+}
+
+pub(crate) fn queue_task_event(
+    state: &Path,
+    identity: &LocalIdentity,
+    delivery: &mut DeliveryStore,
+    channel: Id,
+    text: &str,
+) -> io::Result<String> {
+    queue_frame(
+        state,
+        identity,
+        delivery,
+        Destination {
+            channel,
+            peer: None,
+            route: None,
+            integration: None,
+        },
+        Body::Chat(text),
+        0,
+        None,
+    )
 }
 
 enum IntegrationSource {

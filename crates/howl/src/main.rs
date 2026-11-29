@@ -214,6 +214,7 @@ async fn main() -> ExitCode {
         }
         [group, command @ ..] if group == "enrollment" => howl::enrollment::cli::run(command),
         [group, command @ ..] if group == "workflow" => workflow_command(command).await,
+        [group, state, channel] if group == "tasks" => run_tasks(state, channel).await,
         [group, command @ ..] if group == "roster" => howl::enrollment::roster_cli::run(command),
         [group, action, state, grants, listen @ ..]
             if group == "mcp" && action == "serve" && listen.len() <= 1 =>
@@ -356,6 +357,18 @@ async fn mailbox_deposit(
         println!("More retained messages after mailbox cursor {next}.");
     }
     Ok(())
+}
+
+async fn run_tasks(state: &OsStr, channel: &OsStr) -> io::Result<()> {
+    let mut input = String::new();
+    io::stdin().take(32 * 1024).read_to_string(&mut input)?;
+    let command = if input.trim().is_empty() {
+        howl::task_threads::Command::List
+    } else {
+        serde_json::from_str(&input).map_err(io::Error::other)?
+    };
+    let answer = howl::task_threads::execute(Path::new(state), parse_id(channel)?, command).await?;
+    print_json(answer)
 }
 
 async fn workflow_command(args: &[OsString]) -> io::Result<()> {

@@ -86,6 +86,177 @@ fn start_node(state: &Path, flags: &[&str], stderr: Stdio) -> (Node, String) {
 }
 
 #[tokio::test]
+async fn channel_task_lease_is_arbitrated_on_the_owner_and_updates_replicate() {
+    use howl::{
+        channel::Channel,
+        task_threads::{self, Command},
+    };
+    use serde_json::Value;
+
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["owner", "bob", "carol"].map(|name| directory.path().join(name));
+    let identities = paths
+        .each_ref()
+        .map(|path| LocalIdentity::load_or_create(path).unwrap());
+    let certificates = identities.each_ref().map(LocalIdentity::certificate);
+    for (index, path) in paths.iter().enumerate() {
+        let trust = PeerTrust::open(path).unwrap();
+        for (other, certificate) in certificates.iter().enumerate() {
+            if index != other {
+                trust.pin(certificate, &certificate.fingerprint()).unwrap();
+            }
+        }
+    }
+    let roster = Channel::create(
+        &paths[0],
+        &identities[0],
+        &[*certificates[1].device_id(), *certificates[2].device_id()],
+    )
+    .unwrap();
+    let channel = *roster.id();
+    for index in 1..paths.len() {
+        Channel::join(&paths[index], &identities[index], roster.manifest()).unwrap();
+    }
+    let nodes = paths.each_ref().map(|path| start(path));
+    for (index, path) in paths.iter().enumerate() {
+        let hint = node::export_hint(path, nodes[index].1.parse().unwrap()).unwrap();
+        for (other, destination) in paths.iter().enumerate() {
+            if index != other {
+                node::import_hint(destination, &hint).unwrap();
+            }
+        }
+    }
+    let opened = task_threads::execute(
+        &paths[0],
+        channel,
+        Command::Create {
+            text: "Verify the encrypted task thread".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let task = opened["task"].as_str().unwrap();
+    let read = || Command::Read { task: task.into() };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while task_threads::execute(&paths[1], channel, read())
+            .await
+            .is_err()
+            || task_threads::execute(&paths[2], channel, read())
+                .await
+                .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    async fn settle(state: &Path, channel: [u8; 32], task: &str, command: Command) -> Value {
+        let sent = task_threads::execute(state, channel, command)
+            .await
+            .unwrap();
+        if !sent["outcome"].is_null() {
+            return sent["outcome"].clone();
+        }
+        let request = sent["request"].as_str().unwrap().to_owned();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let picked = task_threads::execute(
+                    state,
+                    channel,
+                    Command::Outcome {
+                        task: task.into(),
+                        request: request.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+                if !picked["outcome"].is_null() {
+                    break picked["outcome"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let claim = || Command::Claim {
+        task: task.into(),
+        seconds: 30,
+    };
+    let (bob, carol) = tokio::join!(
+        settle(&paths[1], channel, task, claim()),
+        settle(&paths[2], channel, task, claim())
+    );
+    let (winner, loser, granted, denied) = if bob["event"] == "applied" {
+        (1, 2, bob, carol)
+    } else {
+        (2, 1, carol, bob)
+    };
+    assert_eq!(granted["action"], "claim");
+    assert_eq!(denied["event"], "rejected");
+    let lease = granted["status"]["lease"].as_str().unwrap();
+    let renew = || Command::Renew {
+        task: task.into(),
+        lease: lease.into(),
+        seconds: 90,
+    };
+    assert_eq!(
+        settle(&paths[loser], channel, task, renew()).await["event"],
+        "rejected"
+    );
+    let extended = settle(&paths[winner], channel, task, renew()).await;
+    assert_eq!(extended["action"], "renew");
+    assert!(extended["status"]["expires_at"].as_u64() > granted["status"]["expires_at"].as_u64());
+    let progress = settle(
+        &paths[winner],
+        channel,
+        task,
+        Command::Progress {
+            task: task.into(),
+            lease: lease.into(),
+            text: "Tests are running".into(),
+        },
+    )
+    .await;
+    assert_eq!(progress["action"], "progress");
+    let completed = settle(
+        &paths[winner],
+        channel,
+        task,
+        Command::Complete {
+            task: task.into(),
+            lease: lease.into(),
+            text: "Result verified".into(),
+        },
+    )
+    .await;
+    assert_eq!(completed["status"]["status"], "completed");
+    let thread = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let outcome = task_threads::execute(&paths[loser], channel, read())
+                .await
+                .unwrap();
+            if outcome["thread"]["state"]["status"] == "completed" {
+                break outcome["thread"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let updates = thread["updates"].as_array().unwrap();
+    let actions: Vec<_> = updates
+        .iter()
+        .map(|event| event["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["claim", "renew", "progress", "complete"]);
+    assert_eq!(updates[2]["text"], "Tests are running");
+    assert_eq!(updates[3]["text"], "Result verified");
+}
+
+#[tokio::test]
 async fn revoked_hosted_device_cannot_send_after_reconnecting() {
     use ed25519_dalek::SigningKey;
 
