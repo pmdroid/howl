@@ -1358,6 +1358,7 @@ dependencies = [
  "curve25519-dalek 5.0.0",
  "ed25519-dalek 3.0.0",
  "exacl",
+ "form_urlencoded",
  "futures-util",
  "getrandom 0.4.3",
  "hex",

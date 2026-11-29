@@ -1,4 +1,5 @@
 pub(crate) mod cursors;
+mod oauth;
 pub(crate) mod resources;
 pub(crate) mod subscriptions;
 pub(crate) mod tasks;
@@ -53,6 +54,17 @@ pub enum IntegrationPermission {
     Cancel,
 }
 
+impl IntegrationPermission {
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Read => "howl:read",
+            Self::Send => "howl:send",
+            Self::Wake => "howl:wake",
+            Self::Cancel => "howl:cancel",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct IntegrationPrincipal {
     id: String,
@@ -60,6 +72,7 @@ pub struct IntegrationPrincipal {
     permissions: Vec<IntegrationPermission>,
     revision: [u8; 32],
     configuration: Arc<PathBuf>,
+    oauth: Option<Arc<oauth::Lease>>,
 }
 
 impl IntegrationPrincipal {
@@ -76,14 +89,31 @@ impl IntegrationPrincipal {
     }
 
     pub async fn is_current(&self) -> bool {
-        load_config(&self.configuration).await.is_ok_and(|config| {
-            let now = unix_time();
-            config.grants.iter().any(|grant| {
-                grant.id == self.id
-                    && now.is_some_and(|now| grant.expires_at > now)
-                    && grant.revision() == self.revision
-            })
-        })
+        let Ok(config) = load_config(&self.configuration).await else {
+            return false;
+        };
+        match (&self.oauth, &config.oauth) {
+            (Some(lease), Some(oauth)) => {
+                lease
+                    .is_current(
+                        oauth,
+                        &config.resource,
+                        &self.id,
+                        self.revision,
+                        &self.permissions,
+                    )
+                    .await
+            }
+            (None, None) => {
+                let now = unix_time();
+                config.grants.iter().any(|grant| {
+                    grant.id == self.id
+                        && now.is_some_and(|now| grant.expires_at > now)
+                        && grant.revision() == self.revision
+                })
+            }
+            _ => false,
+        }
     }
 }
 
@@ -107,7 +137,9 @@ struct Config {
     allowed_origins: Vec<String>,
     #[serde(default = "default_rate")]
     requests_per_minute: u16,
+    #[serde(default)]
     grants: Vec<Grant>,
+    oauth: Option<oauth::Config>,
 }
 
 fn default_rate() -> u16 {
@@ -133,6 +165,7 @@ impl Grant {
 struct Gateway {
     configuration: Arc<PathBuf>,
     challenge: HeaderValue,
+    oauth: Option<Arc<oauth::Verifier>>,
     sessions: Mutex<HashMap<HeaderValue, ([u8; 32], Instant)>>,
     rate: Mutex<HashMap<String, (Instant, u16)>>,
 }
@@ -141,10 +174,10 @@ pub async fn serve<S>(listener: TcpListener, configuration: &Path, handler: S) -
 where
     S: ServerHandler + Clone,
 {
-    let (app, public_https) = router(configuration.to_owned(), handler).await?;
-    if !listener.local_addr()?.ip().is_loopback() && !public_https {
+    let (app, allows_non_loopback) = router(configuration.to_owned(), handler).await?;
+    if !listener.local_addr()?.ip().is_loopback() && !allows_non_loopback {
         return Err(configuration_error(
-            "non-loopback MCP listeners require an HTTPS public resource",
+            "bind MCP OAuth or HTTP resources to loopback and use a local HTTPS proxy for remote access",
         ));
     }
     axum::serve(listener, app).await
@@ -164,6 +197,13 @@ where
     let challenge =
         HeaderValue::from_str(&format!("Bearer resource_metadata=\"{origin}{DISCOVERY}\""))
             .map_err(|_| configuration_error("invalid MCP discovery URL"))?;
+    let oauth = config
+        .oauth
+        .as_ref()
+        .map(|oauth| {
+            oauth::Verifier::new(oauth.provider.clone(), resource.to_string()).map(Arc::new)
+        })
+        .transpose()?;
     let sdk_config = StreamableHttpServerConfig::default()
         .with_allowed_hosts([authority])
         .with_allowed_origins(config.allowed_origins)
@@ -175,6 +215,7 @@ where
     let state = Arc::new(Gateway {
         configuration: Arc::new(configuration),
         challenge,
+        oauth,
         sessions: Mutex::new(HashMap::new()),
         rate: Mutex::new(HashMap::new()),
     });
@@ -183,7 +224,9 @@ where
         "bearer_methods_supported": ["header"],
         "scopes_supported": ["howl:read", "howl:send", "howl:wake", "howl:cancel"]
     });
-    if !config.authorization_servers.is_empty() {
+    if let Some(oauth) = &config.oauth {
+        metadata["authorization_servers"] = json!([oauth.provider.issuer]);
+    } else if !config.authorization_servers.is_empty() {
         metadata["authorization_servers"] = json!(config.authorization_servers);
     }
     let service = StreamableHttpService::new(
@@ -198,7 +241,7 @@ where
             DISCOVERY,
             get(move || async move { ([(header::CACHE_CONTROL, "no-store")], Json(metadata)) }),
         );
-    Ok((app, resource.scheme() == "https"))
+    Ok((app, config.oauth.is_none() && resource.scheme() == "https"))
 }
 
 async fn load_config(path: &Path) -> io::Result<Config> {
@@ -220,12 +263,7 @@ async fn load_config(path: &Path) -> io::Result<Config> {
     let mut tokens = HashSet::new();
     if !(1..=1_000).contains(&config.requests_per_minute)
         || config.grants.iter().any(|grant| {
-            grant.id.is_empty()
-                || grant.id.len() > 64
-                || !grant
-                    .id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            !valid_integration_id(&grant.id)
                 || !ids.insert(grant.id.as_str())
                 || hex32(&grant.token_sha256).is_none_or(|digest| !tokens.insert(digest))
                 || grant
@@ -238,21 +276,36 @@ async fn load_config(path: &Path) -> io::Result<Config> {
     {
         return Err(configuration_error("invalid MCP integration grant"));
     }
-    if config.authorization_servers.iter().any(|issuer| {
-        !Url::parse(issuer).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
-    }) {
+    if config
+        .authorization_servers
+        .iter()
+        .any(|issuer| !oauth::https_url(issuer))
+    {
         return Err(configuration_error(
             "invalid MCP OAuth authorization server",
         ));
     }
+    if config.oauth.as_ref().is_some_and(|oauth| {
+        !config.grants.is_empty()
+            || !oauth.valid()
+            || config
+                .authorization_servers
+                .iter()
+                .any(|issuer| issuer != &oauth.provider.issuer)
+    }) {
+        return Err(configuration_error(
+            "invalid MCP OAuth provider or integration grants",
+        ));
+    }
     Ok(config)
+}
+
+fn valid_integration_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
 fn configuration_error(message: &'static str) -> io::Error {
@@ -296,7 +349,7 @@ fn hex32(input: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-fn bearer_digest(headers: &HeaderMap) -> Option<[u8; 32]> {
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
     if values.next().is_some()
@@ -306,7 +359,7 @@ fn bearer_digest(headers: &HeaderMap) -> Option<[u8; 32]> {
     {
         return None;
     }
-    Some(Sha256::digest(token.as_bytes()).into())
+    Some(token)
 }
 
 fn principal(state: &Gateway, config: &Config, digest: &[u8; 32]) -> Option<IntegrationPrincipal> {
@@ -325,6 +378,7 @@ fn principal(state: &Gateway, config: &Config, digest: &[u8; 32]) -> Option<Inte
         permissions: grant.permissions.clone(),
         revision: grant.revision(),
         configuration: Arc::clone(&state.configuration),
+        oauth: None,
     })
 }
 
@@ -333,6 +387,16 @@ impl Gateway {
         uncached((
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, self.challenge.clone())],
+        ))
+    }
+
+    fn insufficient_scope(&self) -> Response {
+        let mut challenge = self.challenge.as_bytes().to_vec();
+        challenge.extend_from_slice(b", error=\"insufficient_scope\"");
+        let challenge = HeaderValue::from_bytes(&challenge).expect("valid OAuth challenge");
+        uncached((
+            StatusCode::FORBIDDEN,
+            [(header::WWW_AUTHENTICATE, challenge)],
         ))
     }
 
@@ -382,14 +446,38 @@ fn uncached(response: impl IntoResponse) -> Response {
 }
 
 async fn guard(State(state): State<Arc<Gateway>>, mut request: Request, next: Next) -> Response {
-    let Some(digest) = bearer_digest(request.headers()) else {
+    let Some(token) = bearer_token(request.headers()) else {
         return state.unauthorized();
     };
     let Ok(config) = load_config(&state.configuration).await else {
         return uncached(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let Some(principal) = principal(&state, &config, &digest) else {
-        return state.unauthorized();
+    let principal = match (&state.oauth, &config.oauth) {
+        (Some(verifier), Some(oauth)) if verifier.matches_resource(&config.resource) => {
+            let (verified, lease) = match verifier.authorize(oauth, token).await {
+                Ok(authenticated) => authenticated,
+                Err(oauth::Denial::Invalid) => return state.unauthorized(),
+                Err(oauth::Denial::InsufficientScope) => return state.insufficient_scope(),
+                Err(oauth::Denial::Unavailable) => {
+                    return uncached(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            };
+            IntegrationPrincipal {
+                id: verified.id,
+                channels: verified.channels,
+                permissions: verified.permissions,
+                revision: verified.revision,
+                configuration: Arc::clone(&state.configuration),
+                oauth: Some(lease),
+            }
+        }
+        (None, None) => {
+            let Some(principal) = principal(&state, &config, &Sha256::digest(token).into()) else {
+                return state.unauthorized();
+            };
+            principal
+        }
+        _ => return uncached(StatusCode::SERVICE_UNAVAILABLE),
     };
     if !state.within_rate(principal.id(), config.requests_per_minute) {
         return uncached((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]));

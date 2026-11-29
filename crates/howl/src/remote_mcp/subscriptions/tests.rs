@@ -36,6 +36,14 @@ struct Gateway {
 }
 
 impl Gateway {
+    fn client() -> Client {
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+    }
+
     async fn start() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let state = temp.path().join("node");
@@ -68,11 +76,7 @@ impl Gateway {
             sequence: 0,
             device,
             endpoint,
-            client: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap(),
+            client: Self::client(),
             server,
         }
     }
@@ -107,6 +111,7 @@ impl Gateway {
     async fn restart(&mut self) {
         self.server.abort();
         let _ = (&mut self.server).await;
+        self.client = Self::client();
         let address = self
             .endpoint
             .strip_prefix("http://")

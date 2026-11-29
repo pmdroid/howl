@@ -54,6 +54,43 @@ Configure the MCP client to use the Streamable HTTP endpoint and set `Authorizat
 
 Choose the smallest permission set and list each channel explicitly. Use a separate grant ID and token for each integration. Rotate a token by atomically replacing the grant file with the new digest and expiry under the same integration ID. Revoke it by removing its record. The gateway checks the current grant on each request. Clients using legacy MCP sessions reconnect after rotation.
 
+## Sign in with OAuth
+
+Register the gateway's exact HTTPS `/mcp` URL as a resource with your OAuth authorization server. Register the MCP client and its callback URL there, enable authorization code with S256 PKCE, and provision a separate client credential for token introspection. The authorization server supplies its own authorization and token endpoints. It returns active access token claims with `iss`, `aud`, `client_id`, `sub`, `scope`, and `exp` from the HTTPS introspection endpoint. The gateway advertises the issuer in its MCP discovery response.
+
+Set the gateway configuration to OAuth mode and store the introspection client secret in a mode `600` file. The grant matches the issuer's subject and the MCP client's ID. The example grants sending on one channel.
+
+```json
+{
+  "resource": "https://howl.example.ts.net/mcp",
+  "oauth": {
+    "provider": {
+      "issuer": "https://auth.example.net",
+      "introspection_endpoint": "https://auth.example.net/oauth/introspect",
+      "client_id": "howl-gateway",
+      "client_secret_file": "/absolute/path/to/howl-introspection.secret"
+    },
+    "grants": [
+      {
+        "id": "grok-bot",
+        "client_id": "grok-bot-mcp",
+        "subject": "<operator subject at the issuer>",
+        "channels": ["<channel ID>"],
+        "permissions": ["send"]
+      }
+    ]
+  }
+}
+```
+
+Howl requires an active token for the configured resource and applies both its scopes and the channel grant. It rechecks the token during open subscriptions. Remove a grant to revoke access, and restart the gateway after changing its resource or issuer settings. Configure the MCP client with the resource URL and the client credentials registered for that integration.
+
+Keep the gateway on loopback. For tailnet access, run Tailscale Serve on the same device and use the resulting tailnet HTTPS URL as the resource. A TLS-terminated forwarder preserves the incoming HTTP authority.
+
+```sh
+tailscale serve --bg --tls-terminated-tcp=443 tcp://127.0.0.1:8470
+```
+
 ## Connect over a private tunnel or HTTPS
 
 For a private SSH tunnel, keep the service on loopback and forward the same local port from the machine running the MCP client.
