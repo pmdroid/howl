@@ -1,8 +1,8 @@
-import type { D1Database } from "@cloudflare/workers-types";
+import type { Database } from "./database.ts";
 
 declare global {
   interface Env {
-    DB: D1Database;
+    DB: Database;
     WEB_ORIGIN: string;
     GITHUB_CLIENT_ID: string;
     GITHUB_CLIENT_SECRET: string;

@@ -4,6 +4,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
+import { Client } from "pg";
+import { PostgresDatabase } from "./.build/postgres.mjs";
 
 const origin = "https://howl.test";
 const audience = randomBytes(32);
@@ -147,15 +149,25 @@ async function status(response, expected) {
   return raw ? JSON.parse(raw) : null;
 }
 
-test("Native publishing Worker", async (t) => {
+async function verifyWorker(t, postgresUrl) {
+  const postgres = Boolean(postgresUrl);
   let githubId = 42;
   let challenge;
   let revoked = 0;
   const options = {
     modules: true,
-    scriptPath: fileURLToPath(new URL("./.build/worker.mjs", import.meta.url)),
+    scriptPath: fileURLToPath(
+      new URL(postgres ? "./.build/postgres-worker.mjs" : "./.build/worker.mjs", import.meta.url),
+    ),
     compatibilityDate: "2026-07-30",
-    d1Databases: { DB: "00000000-0000-4000-8000-000000000001" },
+    ...(postgres
+      ? {
+          compatibilityFlags: ["nodejs_compat"],
+          hyperdrives: { HYPERDRIVE: postgresUrl },
+        }
+      : {
+          d1Databases: { DB: "00000000-0000-4000-8000-000000000001" },
+        }),
     bindings: {
       WEB_ORIGIN: origin,
       GITHUB_CLIENT_ID: "fixture",
@@ -187,16 +199,31 @@ test("Native publishing Worker", async (t) => {
   const runtime = new Miniflare(options);
   t.after(() => runtime.dispose());
 
-  const db = await runtime.getD1Database("DB");
-  const migrations = new URL("./migrations/", import.meta.url);
-  for (const file of (await readdir(migrations)).sort()) {
-    const schema = await readFile(new URL(file, migrations), "utf8");
-    await db.batch(
-      schema
-        .split(";")
-        .filter((sql) => sql.trim())
-        .map((sql) => db.prepare(sql)),
-    );
+  const openDatabase = () =>
+    postgres ? new PostgresDatabase(postgresUrl) : runtime.getD1Database("DB");
+  const db = await openDatabase();
+  if (postgres) {
+    t.after(() => db.close());
+    const client = new Client({ connectionString: postgresUrl });
+    await client.connect();
+    try {
+      await client.query(
+        await readFile(new URL("./postgres/0001_control_plane.sql", import.meta.url), "utf8"),
+      );
+    } finally {
+      await client.end();
+    }
+  } else {
+    const migrations = new URL("./migrations/", import.meta.url);
+    for (const file of (await readdir(migrations)).sort()) {
+      const schema = await readFile(new URL(file, migrations), "utf8");
+      await db.batch(
+        schema
+          .split(";")
+          .filter((sql) => sql.trim())
+          .map((sql) => db.prepare(sql)),
+      );
+    }
   }
 
   function http(path, options = {}) {
@@ -513,7 +540,10 @@ test("Native publishing Worker", async (t) => {
       };
       const statusPath = "/v2/discovery/status";
       await status(
-        signed(alice, statusPath, "mesh-status", { ...stats, home_relay: "http://example.test/" }),
+        signed(alice, statusPath, "mesh-status", {
+          ...stats,
+          home_relay: "http://example.test/",
+        }),
         400,
       );
       await status(
@@ -584,9 +614,13 @@ test("Native publishing Worker", async (t) => {
       await status(post("/api/mailbox/settings", { enabled: true }, ownerHeaders), 200),
       { enabled: true },
     );
-    await status(signed(alice, "/v1/mailbox/deposit", "mailbox-deposit", deposit), 201);
-    await status(signed(alice, "/v1/mailbox/deposit", "mailbox-deposit", deposit), 204);
+    const deposits = await Promise.all([
+      signed(alice, "/v1/mailbox/deposit", "mailbox-deposit", deposit),
+      signed(alice, "/v1/mailbox/deposit", "mailbox-deposit", deposit),
+    ]);
+    assert.deepEqual(deposits.map(({ status }) => status).sort(), [201, 204]);
     const mailbox = await status(signed(bob, "/v1/mailbox/fetch", "mailbox-fetch", fetchPage), 200);
+    assert.equal(mailbox.envelopes.length, 1);
     assert.equal(mailbox.envelopes[0].ciphertext, frame.ciphertext);
     const ack = { message: frame.message, digest: mailbox.envelopes[0].digest };
     await status(signed(alice, "/v1/mailbox/ack", "mailbox-ack", ack), 404);
@@ -609,8 +643,11 @@ test("Native publishing Worker", async (t) => {
       post("/v1/auth/challenge", { operation: "session" }, headers),
       200,
     );
-    await status(signed(alice, "/v1/auth/session", "session", undefined, { nonce }), 200);
-    await status(signed(alice, "/v1/auth/session", "session", undefined, { nonce }), 401);
+    const replays = await Promise.all([
+      signed(alice, "/v1/auth/session", "session", undefined, { nonce }),
+      signed(alice, "/v1/auth/session", "session", undefined, { nonce }),
+    ]);
+    assert.deepEqual(replays.map(({ status }) => status).sort(), [200, 401]);
     const refresh = async (token) => {
       const bearer = { Authorization: "Bearer " + token };
       const { nonce } = await status(
@@ -725,7 +762,7 @@ test("Native publishing Worker", async (t) => {
       await approve(established, await link(established, "Established", headers), headers);
       const before = await status(signed(established, "/v1/network", "network-read"), 200);
       const stored = async () =>
-        (await runtime.getD1Database("DB"))
+        (postgres ? db : await openDatabase())
           .prepare("SELECT signer, recovery, snapshot FROM control_networks WHERE github_id = 44")
           .first();
       const original = await stored();
@@ -796,4 +833,8 @@ test("Native publishing Worker", async (t) => {
       );
     },
   );
-});
+}
+
+test("Native publishing Worker (D1)", (t) => verifyWorker(t));
+const postgresUrl = process.env.HOWL_TEST_POSTGRES_URL;
+if (postgresUrl) test("Native publishing Worker (Postgres)", (t) => verifyWorker(t, postgresUrl));

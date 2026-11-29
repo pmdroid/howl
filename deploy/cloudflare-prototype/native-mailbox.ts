@@ -32,13 +32,12 @@ const u64 = (value: number) => Number.isSafeInteger(value) && value > 0;
 const sequenceHex = (value: number) => value.toString(16).padStart(16, "0");
 
 async function accountId(db: Env["DB"], github: number) {
-  const authority = await db
-    .prepare(
-      "SELECT json_extract(snapshot, '$.authority[0]') AS genesis FROM control_networks WHERE github_id = ?",
-    )
+  const snapshot = await db
+    .prepare("SELECT snapshot FROM control_networks WHERE github_id = ?")
     .bind(github)
-    .first<string>("genesis");
-  requireValue(authority && authority.length > 256, 401);
+    .first<string>("snapshot");
+  const authority: unknown = snapshot && JSON.parse(snapshot).authority?.[0];
+  requireValue(typeof authority === "string" && authority.length > 256, 401);
   return digest(decodeHex(authority.slice(0, -256)));
 }
 
@@ -178,9 +177,11 @@ async function deposit(db: Env["DB"], caller: Session, parsed: Deposit) {
       ),
     db
       .prepare(`
-      UPDATE control_mailbox_inboxes SET cursor = MAX(cursor, COALESCE((
-        SELECT cursor FROM control_mailbox_envelopes WHERE github_id = ? AND recipient = ? AND message = ?
-      ), cursor)) WHERE github_id = ? AND recipient = ? AND ${permitted}
+      UPDATE control_mailbox_inboxes SET cursor = COALESCE((
+        SELECT envelope.cursor FROM control_mailbox_envelopes AS envelope
+        WHERE envelope.github_id = ? AND envelope.recipient = ? AND envelope.message = ?
+          AND envelope.cursor > control_mailbox_inboxes.cursor
+      ), cursor) WHERE github_id = ? AND recipient = ? AND ${permitted}
     `)
       .bind(github, recipient, message, github, recipient, github),
     db
