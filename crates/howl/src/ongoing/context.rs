@@ -65,25 +65,37 @@ fn format_prompt(
     } else {
         ""
     };
+    let peers: Vec<_> = conversation
+        .peers
+        .iter()
+        .map(|peer| json!({"id": hex::encode(peer.id), "name": peer.name}))
+        .collect();
     if input.source.in_channel() {
+        let collaboration = if input.source == OngoingSource::ChannelPeerReply {
+            " A requested peer has returned a review. Attribute its feedback and report what changed in the original channel thread."
+        } else if !peers.is_empty() {
+            " When the current human message asks for peer input, use send_peer once per requested reviewer. Include the plan or question they need to review. Acknowledge queued requests and let each review return in a later turn."
+        } else {
+            ""
+        };
         let data = json!({
             "agent_host_os": std::env::consts::OS,
             "your_channel_name": conversation.channel_replies.as_ref().map(|rules| &rules.mention),
             "input": input.text,
             "earlier_exchanges": history,
             "conversation_summary": summary,
-            "recent_channel": recent_channel
+            "recent_channel": recent_channel,
+            "available_peers": peers
         });
         return format!(
-            "Reply to the current message in the shared Howl channel. {REPLY_GUIDANCE} Use repository tools when the message asks about the approved snapshot.{channel_guidance}{task_guidance}\n{data}"
+            "Reply to the current message in the shared Howl channel. {REPLY_GUIDANCE} Use repository tools when the message asks about the approved snapshot.{channel_guidance}{task_guidance}{collaboration}\n{data}"
         );
     }
-    let directive = "Continue the Howl conversation. Earlier exchanges and the conversation summary are context. A null reply means that question is already being answered. Use repository tools when the message asks about the approved snapshot. Use send_peer to ask an available peer and wait for a peer_reply in a later turn.";
-    let peers: Vec<_> = conversation
-        .peers
-        .iter()
-        .map(|peer| json!({"id": hex::encode(peer.id), "name": peer.name}))
-        .collect();
+    let directive = if input.source == OngoingSource::PeerRequest {
+        "Answer the requesting agent directly with the requested feedback. Use the approved repository snapshot when relevant."
+    } else {
+        "Continue the Howl conversation. Earlier exchanges and the conversation summary are context. A null reply means that question is already being answered. Use repository tools when the message asks about the approved snapshot. Use send_peer to ask an available peer and wait for a peer_reply in a later turn."
+    };
     let mut data = json!({"agent_host_os":std::env::consts::OS, "source":input.source, "input":input.text, "sender":hex::encode(input.sender),
         "conversation_summary":summary,"earlier_exchanges":history,"available_peers":peers});
     if !recent_channel.is_empty() {
@@ -119,7 +131,10 @@ pub(super) async fn build<F: Fn() -> io::Result<Harness>>(
         && conversation.channel_replies.is_some()
         && matches!(
             input.source,
-            OngoingSource::ChannelMessage | OngoingSource::DirectMessage | OngoingSource::Schedule
+            OngoingSource::ChannelMessage
+                | OngoingSource::ChannelPeerReply
+                | OngoingSource::DirectMessage
+                | OngoingSource::Schedule
         ) {
         channel_context::recent(
             &store,

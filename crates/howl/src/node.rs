@@ -1717,7 +1717,7 @@ mod integration_tests {
             mention: "codex".into(),
         };
         let ask = worker
-            .next_channel_turn(public, &rules, None)
+            .next_channel_turn(public, &rules, None, (public.channel, public.epoch), 1)
             .unwrap()
             .unwrap();
         assert_eq!(ask.text, "a channel question");
@@ -1730,7 +1730,7 @@ mod integration_tests {
         );
         assert!(
             worker
-                .next_channel_turn(public, &rules, None)
+                .next_channel_turn(public, &rules, None, (public.channel, public.epoch), 1)
                 .unwrap()
                 .is_none()
         );
@@ -1816,7 +1816,7 @@ mod integration_tests {
             .unwrap();
         }
         let post = worker
-            .next_channel_turn(public, &rules, None)
+            .next_channel_turn(public, &rules, None, (public.channel, public.epoch), 1)
             .unwrap()
             .unwrap();
         assert_eq!(post.text, "Can @codex, please check this?");
@@ -1832,7 +1832,7 @@ mod integration_tests {
         assert!(!recent.iter().any(|event| event.message == post.message));
         assert!(
             worker
-                .next_channel_turn(public, &rules, None)
+                .next_channel_turn(public, &rules, None, (public.channel, public.epoch), 1)
                 .unwrap()
                 .is_none()
         );
