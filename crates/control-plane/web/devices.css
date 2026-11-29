@@ -34,6 +34,8 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 #retry, #login .button { margin-top: .7rem; }
 #login, #link-choice { max-width: 32rem; padding: 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 #link-choice, #transfer { margin-top: 1.1rem; }
+#link-account { margin-bottom: .65rem; }
+#link-choice .actions { flex-wrap: wrap; margin-top: 0; }
 #network { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: .3rem .8rem; padding: .75rem .9rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 #network code, .device-id, .detail-list code { font-size: .81rem; }
 .dashboard-sections { display: grid; gap: 1.5rem; align-items: start; margin-top: 1.3rem; }

@@ -7,16 +7,27 @@ let mailboxEnabled = false;
 const linkPage = location.pathname === "/link";
 const secretKey = "howl.deviceLink";
 const boundKey = "howl.deviceLinkStarted";
+const teamKey = "howl.deviceLinkTeam";
 let linkSecret;
 let linkBound = false;
+let teamLink = false;
+
+function showTeamForm(show) {
+  element("join-paths").hidden = show;
+  element("join-team-form").hidden = !show;
+  element("back-to-join").hidden = teamLink;
+  if (!show) element("join-code").value = "";
+}
 
 function clearLink() {
   sessionStorage.removeItem(secretKey);
   sessionStorage.removeItem(boundKey);
+  sessionStorage.removeItem(teamKey);
   sessionStorage.removeItem(resumeKey);
   linkSecret = null;
   linkBound = false;
-  element("join-code").value = "";
+  teamLink = false;
+  showTeamForm(false);
 }
 
 function finishLink(message, failed = false) {
@@ -37,12 +48,17 @@ function prepareLink() {
   if (location.hash) {
     history.replaceState(null, "", "/link");
     clearLink();
-    if (/^[0-9a-f]{64}$/.test(fragment)) sessionStorage.setItem(secretKey, fragment);
+    const match = /^(team\.)?([0-9a-f]{64})$/.exec(fragment);
+    if (match) {
+      sessionStorage.setItem(secretKey, match[2]);
+      if (match[1]) sessionStorage.setItem(teamKey, "1");
+    }
   }
   linkSecret = sessionStorage.getItem(secretKey);
   linkBound = sessionStorage.getItem(boundKey) === "1";
+  teamLink = sessionStorage.getItem(teamKey) === "1";
   document.title = "Connect a device · Howl";
-  document.querySelector("h1").textContent = "Connect a device";
+  document.querySelector("h1").textContent = teamLink ? "Join a team" : "Connect a device";
   document.querySelector("#login p").textContent = "Sign in with your GitHub account to connect this device.";
   document.querySelector("#requests h2").textContent = "Requesting device";
   element("members").hidden = true;
@@ -61,6 +77,7 @@ function signedOut() {
   element("approved").replaceChildren();
   element("dashboard").hidden = true;
   element("link-choice").hidden = true;
+  showTeamForm(false);
   element("logout").hidden = true;
   element("login").hidden = false;
   element("retry").hidden = true;
@@ -125,6 +142,9 @@ async function refresh() {
     const response = await request("/api/session");
     if (response.status === 401) return;
     if (!response.ok) throw new Error("Could not verify your GitHub sign-in. Try again.");
+    const session = await response.json();
+    element("link-account").textContent = session.github_login ? "Signed in as @" + session.github_login : "Signed in with GitHub.";
+    if (teamLink) showTeamForm(true);
     element("login").hidden = true;
     element("logout").hidden = false;
     element("link-choice").hidden = false;
@@ -166,17 +186,24 @@ async function linkRequest(action, fields = {}) {
   });
   if (response.status === 401) return null;
   if (response.status === 404 || response.status === 410) {
-    if (fields.invite) throw new Error("This invite is unavailable. Check the code and the GitHub account you signed in with.");
+    if (fields.join === "team") {
+      element("error").textContent = "This invite is unavailable. Check the code and the GitHub account you signed in with.";
+      return null;
+    }
     finishLink("This link has expired or is unavailable to this account. Request a new link on the device.", true);
     return null;
   }
   return response;
 }
 
-async function loadLink(invite = "") {
+async function loadLink(fields = {}) {
   if (!linkSecret) return;
-  const response = await linkRequest("view", invite ? {invite} : {});
+  const response = await linkRequest("view", fields);
   if (!response) return;
+  if (response.status === 409 && fields.join) {
+    element("error").textContent = "This device link could not join that network. Request a fresh link from Howl and try again.";
+    return;
+  }
   if (!response.ok) throw new Error("Could not load this device link. Try again.");
   const view = await response.json();
   element("login").hidden = true;
@@ -190,7 +217,7 @@ async function loadLink(invite = "") {
   sessionStorage.setItem(boundKey, "1");
   linkBound = true;
   element("link-choice").hidden = true;
-  element("join-code").value = "";
+  showTeamForm(false);
   element("dashboard").hidden = false;
   element("empty").hidden = true;
   element("instructions").textContent = view.team
@@ -222,7 +249,7 @@ async function createInvite() {
   }
   const invite = await response.json();
   element("invite-code").value = invite.code;
-  element("invite-help").textContent = "Send this code to @" + invite.github_login + ". They paste it into the device link opened by Howl. The code expires in 24 hours.";
+  element("invite-help").textContent = "Send this code to @" + invite.github_login + ". They open their device link, choose Join a team, and enter the code. It expires in 24 hours.";
   element("invite-result").hidden = false;
 }
 
@@ -284,10 +311,27 @@ element("logout").addEventListener("click", () => run(async () => {
   }
 }));
 element("refresh").addEventListener("click", () => run(refresh));
-element("connect-device").addEventListener("submit", event => {
+element("join-own").addEventListener("click", () => run(() => loadLink({join: "own"})));
+element("join-team").addEventListener("click", () => {
+  element("error").textContent = "";
+  showTeamForm(true);
+  element("join-code").focus();
+});
+element("back-to-join").addEventListener("click", () => {
+  element("error").textContent = "";
+  showTeamForm(false);
+  element("join-team").focus();
+});
+element("join-team-form").addEventListener("submit", event => {
   event.preventDefault();
-  const invite = element("join-code").value.trim();
-  run(() => loadLink(invite));
+  const code = element("join-code");
+  const invite = code.value.trim();
+  if (!invite) {
+    code.value = "";
+    code.reportValidity();
+    return;
+  }
+  run(() => loadLink({join: "team", invite}));
 });
 element("invite-form").addEventListener("submit", event => {
   event.preventDefault();

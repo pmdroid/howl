@@ -207,14 +207,17 @@ pub(crate) async fn viewer(control: &ControlPlane, headers: &HeaderMap) -> Resul
 #[derive(serde::Serialize)]
 struct OwnerSession {
     github_id: i64,
+    github_login: Option<String>,
 }
 
 async fn session(
     State(control): State<Arc<ControlPlane>>,
     headers: HeaderMap,
 ) -> Result<axum::Json<OwnerSession>> {
+    let viewer = viewer(&control, &headers).await?;
     Ok(axum::Json(OwnerSession {
-        github_id: owner(&control, &headers).await?,
+        github_id: viewer.github,
+        github_login: viewer.login,
     }))
 }
 

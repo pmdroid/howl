@@ -17,4 +17,6 @@ Create an empty PostgreSQL database and a login role named `howl_control_runtime
 
 Point an HTTPS reverse proxy at the local HTTP listener. Add `/login/github/callback` on `HOWL_CONTROL_WEB_ORIGIN` to the GitHub OAuth app's callback URLs. Run `HOWL_CONTROL_URL=https://your-howl-host.example howl control login --name NAME STATE_DIR` to link a fresh device. The device opens a browser link and the owner can approve it from the dashboard.
 
+To open a device link directly on the team invite form, add `team.` immediately after `#` in the link. The teammate enters the invite code after signing in.
+
 Howl exchanges messages over iroh. Owners can enable the encrypted offline mailbox from the Devices page. The [Cloudflare D1 trial configuration](../cloudflare-prototype/README.md) uses its own endpoint and database.
