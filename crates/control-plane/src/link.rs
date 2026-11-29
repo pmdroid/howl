@@ -115,6 +115,14 @@ fn stored_peer(row: &Row) -> Result<PeerCertificate> {
 struct BrowserLink {
     secret: String,
     invite: Option<String>,
+    join: Option<JoinPath>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum JoinPath {
+    Own,
+    Team,
 }
 
 #[derive(Deserialize)]
@@ -141,6 +149,14 @@ async fn view(
     web_login::same_origin(&control, &headers)?;
     let viewer = web_login::viewer(&control, &headers).await?;
     let digest = credential_digest(&input.secret)?;
+    let invite = input.invite.as_deref().map(str::trim);
+    if match input.join.as_ref() {
+        Some(JoinPath::Own) => invite.is_some(),
+        Some(JoinPath::Team) => invite.is_none_or(str::is_empty),
+        None => false,
+    } {
+        return Err(Error::Invalid);
+    }
     let mut conn = control.pool.get().await?;
     let tx = conn.transaction().await?;
     let row = tx.query_opt(
@@ -150,7 +166,14 @@ async fn view(
     ).await?.ok_or(Error::NotFound)?;
     let linked_owner = row.get::<_, Option<i64>>("github_id");
     let mut member = row.get::<_, Option<i64>>("member_github_id");
-    let github = match (linked_owner, input.invite.as_deref()) {
+    if linked_owner.is_some()
+        && input
+            .join
+            .is_some_and(|join| matches!(join, JoinPath::Team) != member.is_some())
+    {
+        return Err(Error::Conflict);
+    }
+    let github = match (linked_owner, invite) {
         (Some(github), _) => github,
         (None, Some(invite)) => {
             member = Some(viewer.github);

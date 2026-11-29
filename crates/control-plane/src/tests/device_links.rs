@@ -318,26 +318,49 @@ async fn team_invite_requires_the_target_github_account_and_owner_approval() {
     let identity = enrollment_identity(&state, [61, 62, 63, 64]);
     let link = Link::create(&server, &identity, 62).await;
     let duplicate = Link::create(&server, &identity, 62).await;
-    let claim = |viewer: &Owner, link: &Link| {
+    let join = |viewer: &Owner, link: &Link, path: &str, invite: Option<&str>| {
         viewer
             .http
             .post(format!("{}/api/device-links/view", server.url))
             .header("cookie", &viewer.cookie)
             .header("origin", WEB_ORIGIN)
-            .json(&json!({"secret":link.secret,"invite":code}))
+            .json(&json!({"secret":link.secret,"join":path,"invite":invite}))
             .send()
     };
+    for invite in [None, Some(""), Some("   ")] {
+        assert_eq!(
+            join(&guest, &link, "team", invite).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     assert_eq!(
-        claim(&outsider, &link).await.unwrap().status(),
+        join(&guest, &link, "own", Some(code))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        join(&outsider, &link, "team", Some(code))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NOT_FOUND
     );
-    let claimed = success(claim(&guest, &link).await.unwrap()).await;
+    let claimed = success(join(&guest, &link, "team", Some(code)).await.unwrap()).await;
     assert_eq!(claimed["network_owner"], "team-owner");
     assert_eq!(claimed["team"], true);
     assert_eq!(claimed["state"], "pending");
     assert_eq!(
-        claim(&guest, &duplicate).await.unwrap().status(),
+        join(&guest, &duplicate, "team", Some(code))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        join(&guest, &link, "own", None).await.unwrap().status(),
+        StatusCode::CONFLICT
     );
     let pending = owner.view(&server).await["pending"][0].clone();
     assert_eq!(pending["id"], claimed["device"]);
@@ -431,4 +454,14 @@ async fn team_invite_requires_the_target_github_account_and_owner_approval() {
             StatusCode::UNAUTHORIZED
         );
     }
+    let personal = success(join(&guest, &duplicate, "own", None).await.unwrap()).await;
+    assert_eq!(personal["team"], false);
+    assert_ne!(personal["network"], claimed["network"]);
+    assert_eq!(
+        join(&guest, &duplicate, "team", Some(code))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
 }
