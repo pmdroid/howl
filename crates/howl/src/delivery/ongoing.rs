@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{DeliveryStore, Device, Error, Frame, Id, Result};
-use crate::interaction::{chat_reply, chat_without_skills};
+use crate::interaction::chat_reply;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Thread {
@@ -70,14 +70,8 @@ fn channel_instruction<'a>(text: &'a str, mention: &str) -> Option<&'a str> {
         return (name.strip_prefix('@')?.eq_ignore_ascii_case(mention) && !instruction.is_empty())
             .then_some(instruction);
     }
-    chat_without_skills(text)
-        .split_whitespace()
-        .any(|word| {
-            word.strip_prefix('@').is_some_and(|name| {
-                name.trim_end_matches([',', '.', ':', ';', '!', '?', ')', ']'])
-                    .eq_ignore_ascii_case(mention)
-            })
-        })
+    super::channel_routing::mentions(text)
+        .any(|name| name.eq_ignore_ascii_case(mention))
         .then_some(text)
 }
 
@@ -305,7 +299,7 @@ impl DeliveryStore {
         let mut scanned = None;
         let message = {
             let mut statement = tx.prepare(
-                "SELECT i.id, i.message, i.body, substr(i.stream, 33, 64) FROM inbox i
+                "SELECT i.id, i.message, i.body, substr(i.stream, 33, 64), i.target FROM inbox i
                  JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 0 AND e.recipient IS NULL
                  LEFT JOIN integration_events g ON g.cursor = i.id
                  WHERE substr(i.stream, 1, 32) = ?1 AND (?5 OR substr(i.stream, 33, 64) = ?2)
@@ -329,7 +323,17 @@ impl DeliveryStore {
                     continue;
                 }
                 let text: String = row.get(2)?;
-                if let Some(instruction) = channel_instruction(&text, &rules.mention) {
+                let target = row.get::<_, Option<Id>>(4)?;
+                let instruction = match target {
+                    Some(device) if device == self.local.device => Some(
+                        chat_reply(&text)
+                            .map_or(text.as_str(), |(_, body)| body)
+                            .trim(),
+                    ),
+                    Some(_) => None,
+                    None => channel_instruction(&text, &rules.mention),
+                };
+                if let Some(instruction) = instruction.filter(|text| !text.is_empty()) {
                     selected = Some((row.get::<_, Id>(1)?, instruction.to_owned(), sender));
                     break;
                 }
@@ -367,7 +371,7 @@ impl DeliveryStore {
             sender,
             source: Source::ChannelMessage,
             text,
-            reply_activity: None,
+            reply_activity: Some(message),
         }))
     }
 
@@ -554,6 +558,69 @@ mod tests {
                 &rules.mention
             ),
             Some("Check the results\nPlease be brief")
+        );
+    }
+
+    #[test]
+    fn public_turns_consume_only_their_assigned_messages_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Device {
+            account: [1; 32],
+            device: [2; 32],
+        };
+        let author = Device {
+            account: local.account,
+            device: [3; 32],
+        };
+        let thread = Thread {
+            channel: [4; 32],
+            scope: [5; 32],
+            peer: author,
+            epoch: 1,
+            origin: None,
+        };
+        let members = [local.device, author.device, [8; 32]];
+        let mut store =
+            DeliveryStore::open(&directory.path().join("delivery.db"), &[9; 32], local).unwrap();
+        store.prepare_thread(thread, true).unwrap();
+        for (id, text, target) in [
+            (1u8, "normal channel post", None),
+            (2, "for another agent", Some([8; 32])),
+            (3, "hey", Some(local.device)),
+            (4, "@claude-code check this", None),
+        ] {
+            let stream = [thread.channel, author.account, author.device, [0; 32]];
+            store.connection.execute(
+                "INSERT INTO inbox(stream,message,sequence,epoch,received,expires,digest,kind,body,target)
+                 VALUES (?1,?2,?3,?4,x'00',x'00',x'00',1,?5,?6)",
+                params![stream.as_flattened(), [id; 32], [id], thread.epoch.to_be_bytes(), text, target],
+            ).unwrap();
+            let cursor = store.connection.last_insert_rowid();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO channel_event_addresses VALUES (?1,0,NULL)",
+                    [cursor],
+                )
+                .unwrap();
+        }
+        let rules = ChannelReplies {
+            mention: "claude-code".to_owned(),
+        };
+        for (id, text) in [(3, "hey"), (4, "@claude-code check this")] {
+            let input = store
+                .next_channel_turn(thread, &rules, Some(&members))
+                .unwrap()
+                .unwrap();
+            assert_eq!(input.message, [id; 32]);
+            assert_eq!(input.text, text);
+            assert_eq!(input.reply_activity, Some([id; 32]));
+        }
+        assert!(
+            store
+                .next_channel_turn(thread, &rules, Some(&members))
+                .unwrap()
+                .is_none()
         );
     }
 

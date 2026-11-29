@@ -22,7 +22,9 @@ use crate::{
     delivery::{
         ACK_LENGTH, ACK_TAG, Acknowledgment, AdmissionTime, ApprovedAgentReply, ChannelName,
         DeliveryStore, Device, Frame, IntegrationDelivery, IntegrationDispatch, IntegrationRun,
-        NewIntegrationRun, Payload, Receipt, Stream, run_fingerprint, valid_integration_owner,
+        NewIntegrationRun, Payload, Receipt, Stream,
+        channel_routing::{self, Responder},
+        run_fingerprint, valid_integration_owner,
     },
     discovery::{self, HINT_LEN, RouteHint},
     enrollment::{ChannelPermission, profile::Profile},
@@ -152,8 +154,8 @@ async fn run_node(
                 }
             }
             _ = name_tick.tick() => {
-                if let Err(error) = sync_channel_names(state, &identity, &mut delivery) {
-                    eprintln!("Channel name sync will retry. {error}");
+                if let Err(error) = sync_channel_settings(state, &identity, &mut delivery) {
+                    eprintln!("Channel settings sync will retry. {error}");
                 }
             }
             _ = tick.tick(), if deliveries.len() < DELIVERY_WORKERS => {
@@ -270,6 +272,23 @@ pub(crate) async fn send_channel(state: &Path, channel: Id, text: &str) -> io::R
 
 pub(crate) async fn rename_channel(state: &Path, channel: Id, name: &str) -> io::Result<()> {
     request_message(state, channel, [0; 32], "-", b'N', name.as_bytes()).await?;
+    Ok(())
+}
+
+pub(crate) async fn set_channel_responder(
+    state: &Path,
+    channel: Id,
+    device: Option<Id>,
+) -> io::Result<()> {
+    request_message(
+        state,
+        channel,
+        [0; 32],
+        "-",
+        b'R',
+        &device.unwrap_or_default(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -519,7 +538,7 @@ fn queue(
     if matches!(*command, b'I' | b'P' | b'T') && route.is_some() {
         return Err(invalid("integration operations require a signed route"));
     }
-    let post = matches!(*command, b'C' | b'P' | b'N');
+    let post = matches!(*command, b'C' | b'P' | b'N' | b'R');
     if post && (*peer != [0; 32] || route.is_some()) {
         return Err(invalid(
             "channel posts use the current signed recipients and routes",
@@ -545,7 +564,35 @@ fn queue(
             let roster = Channel::load(state, identity, channel)?;
             let previous = delivery.channel_name(*channel).map_err(io::Error::other)?;
             let name = ChannelName::next(name, previous, unix_time()?)?;
-            publish_channel_name(state, identity, delivery, &roster, &name)
+            publish_channel_setting(
+                state,
+                identity,
+                delivery,
+                &roster,
+                ChannelSetting::Name(name),
+            )
+        }
+        b'R' => {
+            let device: Id = body
+                .try_into()
+                .map_err(|_| invalid("invalid responder device"))?;
+            let roster = Channel::load(state, identity, channel)?;
+            if device != [0; 32]
+                && (device == *identity.certificate().device_id() || !can_respond(&roster, &device))
+            {
+                return Err(invalid("Choose a responder with access to this channel."));
+            }
+            let previous = delivery
+                .channel_responder(*channel)
+                .map_err(io::Error::other)?;
+            let responder = Responder::next(device, previous, unix_time()?)?;
+            publish_channel_setting(
+                state,
+                identity,
+                delivery,
+                &roster,
+                ChannelSetting::Responder(responder),
+            )
         }
         b'S' | b'I' | b'C' | b'P' => {
             let (integration, body) = if matches!(*command, b'I' | b'P') {
@@ -573,6 +620,20 @@ fn queue(
             if text.is_empty() || text.len() > text_limit {
                 return Err(invalid("invalid chat length"));
             }
+            let mut addressed = None;
+            if *command == b'C' && !text.starts_with(crate::task_threads::PREFIX) {
+                let roster = Channel::load(state, identity, channel)?;
+                let device = delivery
+                    .responder_for_post(*channel, roster.epoch(), text)
+                    .map_err(io::Error::other)?;
+                if let Some(device) = device {
+                    let routed = channel_routing::addressed(device, text);
+                    if routed.len() > CHAT_LIMIT {
+                        return Err(invalid("Addressed channel message is too long."));
+                    }
+                    addressed = Some(routed);
+                }
+            }
             queue_frame(
                 state,
                 identity,
@@ -581,7 +642,7 @@ fn queue(
                     integration,
                     ..address
                 },
-                Body::Chat(text),
+                Body::Chat(addressed.as_deref().unwrap_or(text)),
                 0,
                 None,
             )
@@ -739,26 +800,46 @@ pub(crate) fn create_member_channel(
     Ok(channel)
 }
 
-fn publish_channel_name(
+pub(crate) fn can_respond(channel: &Channel, device: &Id) -> bool {
+    channel.allows(device, ChannelPermission::Send)
+        && channel.allows(device, ChannelPermission::Receive)
+}
+
+enum ChannelSetting {
+    Name(ChannelName),
+    Responder(Responder),
+}
+
+fn publish_channel_setting(
     state: &Path,
     identity: &LocalIdentity,
     delivery: &mut DeliveryStore,
     channel: &Channel,
-    name: &ChannelName,
+    setting: ChannelSetting,
 ) -> io::Result<String> {
     let local = identity.certificate();
     if !channel.allows(local.device_id(), ChannelPermission::Send) {
-        return Err(forbidden("local device cannot rename this channel"));
+        return Err(forbidden("local device cannot update this channel"));
     }
     if !channel.members().iter().any(|member| {
         member.device_id() != local.device_id()
             && channel.allows(member.device_id(), ChannelPermission::Receive)
     }) {
-        delivery
-            .record_channel_name(*channel.id(), channel.epoch(), name)
-            .map_err(io::Error::other)?;
+        match &setting {
+            ChannelSetting::Name(name) => {
+                delivery.record_channel_name(*channel.id(), channel.epoch(), name)
+            }
+            ChannelSetting::Responder(responder) => {
+                delivery.save_channel_responder(*channel.id(), channel.epoch(), responder)
+            }
+        }
+        .map_err(io::Error::other)?;
         return Ok("saved".to_owned());
     }
+    let encoded = match &setting {
+        ChannelSetting::Name(name) => name.encode(),
+        ChannelSetting::Responder(responder) => responder.encode(),
+    };
     queue_frame(
         state,
         identity,
@@ -769,19 +850,31 @@ fn publish_channel_name(
             route: None,
             integration: None,
         },
-        Body::Chat(&name.encode()),
+        Body::Chat(&encoded),
         0,
         None,
     )
 }
 
-fn sync_channel_names(
+fn sync_channel_settings(
     state: &Path,
     identity: &LocalIdentity,
     delivery: &mut DeliveryStore,
 ) -> io::Result<()> {
     let local = identity.certificate();
-    for (id, epoch, name) in delivery.named_channels().map_err(io::Error::other)? {
+    let names = delivery.named_channels().map_err(io::Error::other)?;
+    let responders = delivery
+        .channel_responder_updates()
+        .map_err(io::Error::other)?;
+    for (id, epoch, setting) in names
+        .into_iter()
+        .map(|(id, epoch, name)| (id, epoch, ChannelSetting::Name(name)))
+        .chain(
+            responders
+                .into_iter()
+                .map(|(id, epoch, responder)| (id, epoch, ChannelSetting::Responder(responder))),
+        )
+    {
         let channel = match Channel::load(state, identity, &id) {
             Ok(channel) => channel,
             Err(error)
@@ -797,7 +890,7 @@ fn sync_channel_names(
             Err(error) => return Err(error),
         };
         if channel.epoch() > epoch && channel.allows(local.device_id(), ChannelPermission::Send) {
-            publish_channel_name(state, identity, delivery, &channel, &name)?;
+            publish_channel_setting(state, identity, delivery, &channel, setting)?;
         }
     }
     Ok(())
@@ -911,7 +1004,8 @@ pub(crate) fn queue_ongoing_reply(
 pub(crate) fn queue_reply_activity(
     state: &Path,
     identity: &LocalIdentity,
-    thread: crate::delivery::OngoingThread,
+    channel: Id,
+    recipient: Id,
     route: &str,
     in_reply_to: Id,
 ) -> io::Result<()> {
@@ -922,8 +1016,8 @@ pub(crate) fn queue_reply_activity(
         identity,
         &mut delivery,
         Destination {
-            channel: thread.channel,
-            audience: Audience::Direct(thread.peer.device),
+            channel,
+            audience: Audience::Direct(recipient),
             route: parse_route(route.as_bytes())?,
             integration: None,
         },
@@ -1827,7 +1921,15 @@ mod integration_tests {
         assert_eq!(input.reply_activity, Some(prompt_metadata.message_id));
 
         for request in [[99; 32], prompt_metadata.message_id] {
-            queue_reply_activity(&agent, &responder, thread, "-", request).unwrap();
+            queue_reply_activity(
+                &agent,
+                &responder,
+                thread.channel,
+                thread.peer.device,
+                "-",
+                request,
+            )
+            .unwrap();
         }
         let mut frames = agent_store
             .claim_due(Some(thread.channel), now + 1, 4)

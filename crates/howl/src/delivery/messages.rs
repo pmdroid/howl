@@ -10,6 +10,7 @@ pub struct ChannelMessage {
     pub received_at: u64,
     pub body: Body<String>,
     pub integration: Option<Id>,
+    pub(crate) responder: Option<Id>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -287,6 +288,33 @@ impl DeliveryStore {
         Ok(expires.map(u64::from_be_bytes))
     }
 
+    pub(crate) fn channel_reply_activity(&self, channel: Id, now: u64) -> Result<Vec<(Id, Id)>> {
+        let local = [channel, self.local.account, self.local.device];
+        let mut query = self.connection.prepare(
+            "SELECT activity.target, substr(activity.stream, 65, 32) FROM inbox activity
+             JOIN channels c ON c.channel = ?1 AND c.epoch = activity.epoch
+             WHERE activity.kind = 6 AND activity.frame IS NOT NULL AND substr(activity.stream, 1, 32) = ?1
+               AND activity.expires > ?2
+               AND EXISTS (
+                   SELECT 1 FROM inbox sent JOIN channel_event_addresses e ON e.cursor = sent.id
+                   WHERE sent.message = activity.target AND sent.kind = 1 AND sent.epoch = activity.epoch
+                     AND substr(sent.stream, 1, 96) = ?3 AND e.outbound = 1 AND e.recipient IS NULL
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM agent_replies a JOIN inbox reply ON reply.id = a.cursor
+                   WHERE a.in_reply_to = activity.target AND reply.epoch = activity.epoch
+                     AND substr(reply.stream, 1, 96) = substr(activity.stream, 1, 96)
+               )
+             GROUP BY 1, 2 ORDER BY MAX(activity.expires) DESC LIMIT 32",
+        )?;
+        Ok(query
+            .query_map(
+                params![channel, now.to_be_bytes(), local.as_flattened()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn channel_message(
         &self,
         channel: Id,
@@ -314,11 +342,16 @@ pub(super) fn record_outbound(
     now: u64,
     body: Body<&str>,
     chat_kind: u8,
+    public_chat: bool,
 ) -> Result<i64> {
     let (kind, target, text) = match &body {
+        Body::Chat(text) if chat_kind == 1 && public_chat => {
+            let (target, text) = super::channel_routing::split(text);
+            (chat_kind, target, text)
+        }
         Body::Chat(text) => (chat_kind, None, *text),
         Body::AgentReply(reply) => (3, None, reply.text),
-        Body::Wake { session, text } => (4, Some(session), *text),
+        Body::Wake { session, text } => (4, Some(*session), *text),
         Body::CancelWake { .. } | Body::ReplyActivity { .. } => return Err(Error::InvalidFrame),
     };
     connection.execute(
@@ -398,7 +431,8 @@ fn read_event(row: &Row<'_>) -> rusqlite::Result<ChannelEvent> {
 
 fn read(row: &Row<'_>) -> rusqlite::Result<ChannelMessage> {
     let text = row.get(3)?;
-    let body = match row.get::<_, u8>(4)? {
+    let kind = row.get::<_, u8>(4)?;
+    let body = match kind {
         1 => Body::Chat(text),
         3 => Body::AgentReply(AgentReply {
             agent: row.get(5)?,
@@ -420,5 +454,6 @@ fn read(row: &Row<'_>) -> rusqlite::Result<ChannelMessage> {
         received_at: u64::from_be_bytes(row.get(2)?),
         body,
         integration: row.get("integration_actor")?,
+        responder: if kind == 1 { row.get(9)? } else { None },
     })
 }

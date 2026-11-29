@@ -668,15 +668,78 @@ async fn named_channel_is_delivered_only_to_selected_members() {
         .await;
     assert_eq!(source_page["events"], json!([]));
 
+    let rejected = alice
+        .request(json!({"action":"chat_set_responder", "channel":channel, "responder":devices[2]}))
+        .header(header::ORIGIN, &alice.origin)
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(rejected.status().is_client_error());
+    alice
+        .api(json!({"action":"chat_set_responder", "channel":channel, "responder":devices[1]}))
+        .await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let view = bob.api(json!({"action":"chat_overview"})).await;
+            if view["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == channel && item["responder"] == devices[1])
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
     alice
         .api(json!({"action":"chat_send", "channel":channel, "text":"Private release update"}))
         .await;
-    tokio::time::timeout(WAIT, async {
+    let original = tokio::time::timeout(WAIT, async {
         loop {
             let page = bob
                 .api(json!({"action":"chat_events", "channel":channel, "after":0}))
                 .await;
             if page["events"][0]["text"] == "Private release update" {
+                assert_eq!(page["events"][0]["responder"], devices[1]);
+                break page["events"][0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let sent = alice
+        .api(json!({"action":"chat_events", "channel":channel, "after":0}))
+        .await;
+    assert_eq!(sent["events"][0]["message"], original["message"]);
+    alice
+        .api(json!({"action":"chat_send", "channel":channel, "text":"@codex Take a look"}))
+        .await;
+    alice
+        .api(json!({"action":"chat_set_responder", "channel":channel, "responder":null}))
+        .await;
+    alice.api(json!({"action":"chat_reply", "channel":channel, "cursor":sent["events"][0]["cursor"], "parent":original["message"], "text":"Any news?"})).await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let page = bob
+                .api(json!({"action":"chat_events", "channel":channel, "after":0}))
+                .await;
+            let events = page["events"].as_array().unwrap();
+            if let (Some(follow_up), Some(mention)) = (
+                events.iter().find(|event| event["text"] == "Any news?"),
+                events
+                    .iter()
+                    .find(|event| event["text"] == "@codex Take a look"),
+            ) {
+                assert_eq!(follow_up["text"], "Any news?");
+                assert_eq!(follow_up["responder"], devices[1]);
+                assert_eq!(follow_up["in_reply_to"], original["message"]);
+                assert!(mention.get("responder").is_none());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

@@ -77,6 +77,12 @@ CREATE TABLE IF NOT EXISTS channel_names (
     revision BLOB NOT NULL,
     epoch BLOB NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS channel_responders (
+    channel BLOB PRIMARY KEY,
+    responder BLOB NOT NULL CHECK (length(responder) = 32),
+    revision BLOB NOT NULL CHECK (length(revision) = 8),
+    epoch BLOB NOT NULL CHECK (length(epoch) = 8)
+) STRICT;
 CREATE INDEX IF NOT EXISTS inbox_reply_activity ON inbox(substr(stream, 1, 96), expires) WHERE kind = 6;
 CREATE INDEX IF NOT EXISTS inbox_reply_activity_expiring_frame ON inbox(expires)
     WHERE kind = 6 AND frame IS NOT NULL;
