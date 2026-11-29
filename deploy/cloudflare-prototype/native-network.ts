@@ -400,12 +400,20 @@ async function readNetwork(request: Request, env: Env) {
   const current = await network(env, session.github_id);
   if (!current) return reply(null, 409);
   const member = await approvedPeer(env, session);
+  const names = member
+    ? await env.DB.prepare("SELECT device, name FROM control_members WHERE github_id = ?")
+        .bind(session.github_id)
+        .all<{ device: string; name: string }>()
+    : null;
   return reply({
     state: member ? "approved" : "pending",
     account_managed: true,
     network: current.channel,
     founder: current.founder,
     snapshot: member ? current.snapshot : null,
+    device_names: Object.fromEntries(
+      names?.results.map(({ device, name }) => [device, name]) ?? [],
+    ),
     authority: current.snapshot?.authority ?? [],
     designation: current.snapshot?.designation ?? null,
     pending: [],

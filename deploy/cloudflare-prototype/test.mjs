@@ -366,7 +366,11 @@ test("Native publishing Worker", async (t) => {
       await approve(alice, aliceLink, ownerHeaders);
       await approve(bob, bobLink, ownerHeaders);
       await approve(stranger, strangerLink, anotherHeaders);
-      const { snapshot, network } = await status(signed(alice, "/v1/network", "network-read"), 200);
+      const { snapshot, network, device_names } = await status(
+        signed(alice, "/v1/network", "network-read"),
+        200,
+      );
+      assert.deepEqual(device_names, { [alice.id]: "Mac mini", [bob.id]: "Agentbox" });
       assert.equal(snapshot.devices.length, 2);
       assert.equal(snapshot.rosters.length, 2);
       assert.deepEqual(
@@ -395,6 +399,9 @@ test("Native publishing Worker", async (t) => {
         200,
       );
       assert.equal(renamed.name, "Linux device");
+      const renamedView = await status(signed(alice, "/v1/network", "network-read"), 200);
+      assert.equal(renamedView.device_names[bob.id], "Linux device");
+      assert.deepEqual(renamedView.snapshot, snapshot);
       const unwanted = device();
       const rejected = await link(unwanted, "Declined", ownerHeaders);
       await status(
@@ -686,7 +693,11 @@ test("Native publishing Worker", async (t) => {
       0,
     );
 
-    const after = (await status(signed(keeper, "/v1/network", "network-read"), 200)).snapshot;
+    const { snapshot: after, device_names } = await status(
+      signed(keeper, "/v1/network", "network-read"),
+      200,
+    );
+    assert.equal(device_names[bob.id], undefined);
     assert.ok(!after.devices.some((device) => device.peer === bob.peer));
     assert.deepEqual(after.rosters.slice(0, -1), before.rosters);
     const roster = bytes(after.rosters.at(-1));
