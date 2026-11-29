@@ -21,7 +21,7 @@ use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Position, Rect},
     style::{Modifier, Style},
-    text::Line,
+    text::{Line, Span, Text},
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 use serde::Deserialize;
@@ -1411,10 +1411,10 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
     } else if app.pending {
         "Working…".into()
     } else if app.draft.is_empty() {
-        if app.conversation().is_some() {
-            "Type a message · Enter to send · @ or # to switch".into()
-        } else {
-            "Join a channel to start chatting".into()
+        match app.conversation() {
+            Some((_, None)) => "Channel chat · @name to message an agent directly".into(),
+            Some((_, Some(_))) => "Type a direct message · Enter to send".into(),
+            None => "Join a channel to start chatting".into(),
         }
     } else {
         let shown = compose.width.saturating_sub(2) as usize;
@@ -1596,17 +1596,23 @@ fn draw_list<'a>(
 ) {
     hits.0.push((area, Hit::Pane(focus)));
     let inner = block.inner(area);
+    let items: Vec<_> = items.into_iter().collect();
+    let heights: Vec<_> = items.iter().map(ListItem::height).collect();
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    let len = list.len();
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, area, &mut state);
-    for (row, index) in (state.offset()..len).take(inner.height.into()).enumerate() {
+    let mut row = inner.y;
+    for (index, height) in heights.into_iter().enumerate().skip(state.offset()) {
+        if height > usize::from(inner.bottom().saturating_sub(row)) {
+            break;
+        }
         hits.0.push((
-            Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+            Rect::new(inner.x, row, inner.width, height as u16),
             Hit::Row(focus, index),
         ));
+        row += height as u16;
     }
 }
 
@@ -1632,7 +1638,13 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
         if let Some(actor) = message.agent.as_ref().or(message.target.as_ref()) {
             text.push_str(&format!("\nAgent {actor}"));
         }
-        text.push_str(&format!("\n\n{}", visible(&message.text)));
+        text.push_str("\n\n");
+        for (index, line) in message.text.split('\n').enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push_str(&visible(line));
+        }
         frame.render_widget(
             Paragraph::new(text)
                 .block(block)
@@ -1645,6 +1657,11 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
     if view.events.is_empty() {
         hits.0.push((area, Hit::Pane(Focus::Messages)));
         frame.render_widget(Paragraph::new("No messages yet.").block(block), area);
+        return;
+    }
+    let inner = block.inner(area);
+    if inner.is_empty() {
+        frame.render_widget(block, area);
         return;
     }
     let items = view.events.iter().map(|event| {
@@ -1664,8 +1681,12 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
             .in_reply_to
             .as_ref()
             .map_or_else(String::new, |id| format!(" ↳{}", short(id)));
-        let text: String = message.text.chars().take(320).map(display_char).collect();
-        ListItem::new(format!("{sender}{thread}  {text}"))
+        let text = format!("{sender}{thread}  {}", message.text);
+        ListItem::new(chat_text(
+            &text,
+            inner.width.into(),
+            inner.height.saturating_sub(1).max(1).into(),
+        ))
     });
     draw_list(
         frame,
@@ -1676,6 +1697,38 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
         items,
         Some(view.selected),
     );
+}
+
+fn chat_text(text: &str, width: usize, limit: usize) -> Text<'static> {
+    let mut lines = Vec::new();
+    let mut clipped = false;
+    'message: for paragraph in text.split('\n') {
+        if lines.len() == limit {
+            clipped = true;
+            break;
+        }
+        let mut line = String::new();
+        let mut used = 0;
+        let span = Span::raw(visible(paragraph));
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let cells = Span::raw(grapheme.symbol).width();
+            if used != 0 && used + cells > width {
+                lines.push(Line::raw(std::mem::take(&mut line)));
+                if lines.len() == limit {
+                    clipped = true;
+                    break 'message;
+                }
+                used = 0;
+            }
+            line.push_str(grapheme.symbol);
+            used += cells;
+        }
+        lines.push(Line::raw(line));
+    }
+    if clipped && let [_, .., last] = lines.as_mut_slice() {
+        *last = Line::raw("… open message");
+    }
+    Text::from(lines)
 }
 
 fn status_text(app: &App) -> String {

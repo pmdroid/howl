@@ -512,3 +512,54 @@ fn catalog_names_appear_in_the_header_and_direct_messages() {
     assert!(screen.contains("Howl · Mac mini"));
     assert!(screen.contains("@Claude Code"));
 }
+
+#[test]
+fn replies_wrap_in_the_timeline_and_each_line_opens_the_message() {
+    let mut app = app();
+    app.peer = Some(PEER);
+    let destination = app.conversation().unwrap();
+    let mut view = ConversationView::default();
+    view.append(EventPage {
+        events: vec![
+            event(1, "A previous message"),
+            event(
+                2,
+                &format!("{} continued\nSecond paragraph", "a".repeat(58)),
+            ),
+        ],
+        cursor: 2,
+        gap: false,
+        more: false,
+    });
+    app.views.insert(destination, view);
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    let mut hits = HitMap::default();
+    terminal.draw(|frame| hits = draw(frame, &app)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("continued"));
+    assert!(screen.contains("Second paragraph"));
+    let reply = hits
+        .0
+        .iter()
+        .find_map(|(area, hit)| matches!(hit, Hit::Row(Focus::Messages, 1)).then_some(*area))
+        .unwrap();
+    assert!(reply.height >= 3);
+    mouse(
+        &mut app,
+        &hits,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: reply.x,
+            row: reply.bottom() - 1,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert!(app.detail);
+    assert_eq!(app.views[&destination].selected, 1);
+}
