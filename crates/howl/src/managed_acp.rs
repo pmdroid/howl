@@ -41,6 +41,7 @@ use futures_util::{SinkExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     process::{ChildStderr, ChildStdin, ChildStdout},
     sync::{broadcast, mpsc, oneshot, watch},
     time::{Instant, sleep, timeout},
@@ -374,17 +375,58 @@ impl ManagedSession {
         snapshot: [u8; 32],
         link: tokio::net::UnixStream,
     ) -> Result<Self> {
+        let pipes = link.into_split();
+        Self::direct(root, commit, snapshot, None, pipes).await
+    }
+
+    pub(crate) async fn host_work(
+        root: &Path,
+        snapshot: &Snapshot,
+        cwd: PathBuf,
+        pipes: (ChildStdout, ChildStdin),
+    ) -> Result<Self> {
+        let workspace = HostWorkspace {
+            cwd,
+            server: None,
+            editable: false,
+            work: false,
+        };
+        Self::direct(
+            root,
+            snapshot.commit().to_owned(),
+            snapshot.selection(),
+            Some(workspace),
+            pipes,
+        )
+        .await
+    }
+
+    async fn direct(
+        root: &Path,
+        commit: String,
+        snapshot: [u8; 32],
+        workspace: Option<HostWorkspace>,
+        (input, output): (
+            impl AsyncRead + Send + Unpin + 'static,
+            impl AsyncWrite + Send + Unpin + 'static,
+        ),
+    ) -> Result<Self> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(io::Error::other)?;
+        let (harness, engine) = if workspace.is_some() {
+            ("host-work", "host")
+        } else {
+            ("microvm", "qemu")
+        };
         let journal = Journal::new(
             root,
             SessionState {
                 id: hex::encode(random),
-                harness: "microvm".into(),
+                harness: harness.into(),
                 commit,
                 snapshot,
                 profile: [0; 32],
-                engine: "qemu".into(),
+                engine: engine.into(),
                 remote_session: None,
                 container: None,
                 capabilities: Capabilities::default(),
@@ -402,11 +444,10 @@ impl ManagedSession {
             restore: Restore::Fresh,
             channels: Arc::new(Mutex::new(Some((requests, ready)))),
             mode: ClientMode::V1,
-            workspace: None,
-            guest: true,
+            workspace,
+            direct_tools: true,
         };
         tokio::spawn(async move {
-            let (input, output) = link.into_split();
             let outgoing = SinkExt::<String>::sink_map_err(
                 FramedWrite::new(output, LinesCodec::new()),
                 io::Error::other,
@@ -601,7 +642,7 @@ impl ManagedSession {
             channels: Arc::new(Mutex::new(Some((requests, ready)))),
             mode: ClientMode::V1,
             workspace: host.as_ref().map(|host| host.workspace.clone()),
-            guest: false,
+            direct_tools: false,
         };
         let export = editable
             .then(|| {
@@ -778,7 +819,7 @@ struct HostWorkspace {
     editable: bool,
     work: bool,
     cwd: PathBuf,
-    server: McpServer,
+    server: Option<McpServer>,
 }
 
 async fn start_host_agent(
@@ -816,7 +857,7 @@ async fn start_host_agent(
         editable,
         work,
         cwd: process.cwd.clone(),
-        server,
+        server: Some(server),
     };
     Ok(HostSession {
         process,
@@ -942,7 +983,7 @@ struct Driver {
     channels: Arc<Mutex<Option<DriverChannels>>>,
     mode: ClientMode,
     workspace: Option<HostWorkspace>,
-    guest: bool,
+    direct_tools: bool,
 }
 
 impl Driver {
@@ -983,7 +1024,7 @@ async fn drive_v1(
         channels,
         mode,
         workspace,
-        guest,
+        direct_tools,
     } = driver;
     let notifications = journal.subscribe();
     let permission_state = journal.subscribe();
@@ -1040,7 +1081,7 @@ async fn drive_v1(
                         )
                     );
                 let (kind, selected) =
-                    if guest || repository_read || repository_edit || conversation_tool {
+                    if direct_tools || repository_read || repository_edit || conversation_tool {
                         (
                             PermissionOptionKind::AllowOnce,
                             PermissionDecision::AllowOnce,
@@ -1154,9 +1195,8 @@ async fn initialize_v1(
     record_capabilities(journal, ProtocolVersion::V1, capabilities, restore)?;
     let session = if restore == Restore::Fresh {
         let request = match workspace {
-            Some(workspace) => {
-                NewSessionRequest::new(workspace.cwd).mcp_servers(vec![workspace.server])
-            }
+            Some(workspace) => NewSessionRequest::new(workspace.cwd)
+                .mcp_servers(workspace.server.into_iter().collect()),
             None => NewSessionRequest::new(WORKSPACE),
         };
         call(connection.send_request(request)).await?.session_id

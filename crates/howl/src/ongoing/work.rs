@@ -1,3 +1,4 @@
+use serde::Serialize;
 use serde_json::Value;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -8,6 +9,80 @@ use crate::{
 };
 
 const LIMIT: Duration = Duration::from_secs(900);
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RunnerConfig {
+    Microvm,
+    Host { command: Vec<String> },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum Runner {
+    Microvm(crate::microvm::Profile),
+    Host { command: Vec<String> },
+}
+
+impl Runner {
+    pub(super) fn load(state: &Path, config: Option<RunnerConfig>) -> io::Result<Self> {
+        match config.unwrap_or(RunnerConfig::Microvm) {
+            RunnerConfig::Microvm => crate::microvm::Profile::load(state).map(Self::Microvm),
+            RunnerConfig::Host { command } => {
+                if !command
+                    .first()
+                    .is_some_and(|path| Path::new(path).is_absolute() && Path::new(path).is_file())
+                    || command.iter().any(|arg| arg.contains('\0'))
+                {
+                    return Err(invalid(
+                        "configure an absolute host ACP executable and its arguments",
+                    ));
+                }
+                Ok(Self::Host { command })
+            }
+        }
+    }
+}
+
+enum Worker {
+    Microvm(Guest),
+    Host(super::host_work::Worker),
+}
+
+impl Worker {
+    async fn start(state: &Path, runner: &Runner, snapshot: Snapshot) -> io::Result<Self> {
+        match runner {
+            Runner::Microvm(profile) => Guest::start(state, profile, snapshot)
+                .await
+                .map(Self::Microvm),
+            Runner::Host { command } => super::host_work::Worker::start(state, snapshot, command)
+                .await
+                .map(Self::Host),
+        }
+    }
+
+    async fn prompt(&self, instruction: String) -> io::Result<String> {
+        match self {
+            Self::Microvm(guest) => guest.prompt(instruction, LIMIT).await,
+            Self::Host(host) => host.session.prompt_text(instruction, LIMIT).await,
+        }
+    }
+
+    async fn cancel(&self) -> io::Result<()> {
+        let session = match self {
+            Self::Microvm(guest) => &guest.session,
+            Self::Host(host) => &host.session,
+        };
+        session.cancel().await.map_err(io::Error::other)
+    }
+
+    async fn finish(self, run: &str) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Microvm(guest) => guest.finish(run).await,
+            Self::Host(host) => host.finish(run).await,
+        }
+    }
+}
 
 pub(crate) struct WorkTools {
     state: PathBuf,
@@ -254,10 +329,10 @@ pub(super) async fn serve<F>(
 where
     F: Fn() -> io::Result<Harness> + Send + Sync + 'static,
 {
-    let profile = context
-        .microvm
+    let runner = context
+        .work_runner
         .as_ref()
-        .ok_or_else(|| io::Error::other("missing microVM profile"))?;
+        .ok_or_else(|| io::Error::other("missing work runner"))?;
     let directory = StateDirectory::open(&context.state)?;
     let mut delivery =
         node::open_delivery(&context.state, &directory, &context.identity.certificate())?;
@@ -288,7 +363,7 @@ where
         };
         let job = execute(
             &context.state,
-            profile,
+            runner,
             &conversation,
             &work,
             &mut delivery,
@@ -324,7 +399,7 @@ where
 
 async fn execute(
     state: &Path,
-    profile: &crate::microvm::Profile,
+    runner: &Runner,
     conversation: &Conversation,
     work: &Work,
     delivery: &mut DeliveryStore,
@@ -335,11 +410,11 @@ async fn execute(
     if snapshot.selection() != work.selection {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let boot = Guest::start(state, profile, snapshot);
+    let boot = Worker::start(state, runner, snapshot);
     tokio::pin!(boot);
     let mut tick = interval(TICK);
     let mut feedback = None;
-    let guest = loop {
+    let worker = loop {
         tokio::select! {
             result = &mut boot => break result?,
             _ = tick.tick() => {
@@ -353,7 +428,7 @@ async fn execute(
         None => work.instruction.clone(),
     };
     let reply = loop {
-        let turn = guest.prompt(instruction, LIMIT);
+        let turn = worker.prompt(instruction);
         tokio::pin!(turn);
         let result = loop {
             tokio::select! {
@@ -361,7 +436,7 @@ async fn execute(
                 _ = tick.tick() => {
                     if let Some(update) = control(delivery, work.id, &allowed)? {
                         feedback = Some(update);
-                        guest.session.cancel().await.map_err(io::Error::other)?;
+                        worker.cancel().await?;
                         break timeout(Duration::from_secs(5), &mut turn).await.map_err(io::Error::other)?;
                     }
                 }
@@ -377,7 +452,7 @@ async fn execute(
             break result?;
         }
     };
-    Ok((reply, guest.finish(&hex::encode(work.id)).await?))
+    Ok((reply, worker.finish(&hex::encode(work.id)).await?))
 }
 
 fn control(
