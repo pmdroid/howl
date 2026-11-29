@@ -21,6 +21,7 @@ fn event(cursor: u64, text: &str) -> Event {
             target: None,
             in_reply_to: Some(hex::encode([6u8; 32])),
             context_digest: None,
+            responder: None,
         },
     }
 }
@@ -108,6 +109,7 @@ fn reply_activity_stays_out_of_the_timeline_and_clears_when_expired() {
         gap: false,
         more: false,
         reply_activity_until: Some(now + 15),
+        channel_reply_activity: Vec::new(),
     });
     assert!(view.events.is_empty());
     assert_eq!(status_text(&app), "Claude Code is working on a reply…");
@@ -168,6 +170,7 @@ fn cursor_deduplicates_reconnect_and_permission_loss_clears_the_view() {
         gap: false,
         more: false,
         reply_activity_until: None,
+        channel_reply_activity: Vec::new(),
     });
     view.append(EventPage {
         events: vec![event(3, "duplicate"), event(4, "third")],
@@ -175,6 +178,7 @@ fn cursor_deduplicates_reconnect_and_permission_loss_clears_the_view() {
         gap: true,
         more: false,
         reply_activity_until: None,
+        channel_reply_activity: Vec::new(),
     });
     assert_eq!(view.events.len(), 3);
     assert_eq!(view.cursor, 8);
@@ -197,6 +201,7 @@ fn cursor_deduplicates_reconnect_and_permission_loss_clears_the_view() {
                 gap: false,
                 more: false,
                 reply_activity_until: None,
+                channel_reply_activity: Vec::new(),
             }),
             workflows: None,
         }),
@@ -280,6 +285,7 @@ fn remote_cancellation_is_scoped_to_an_outgoing_human_wake() {
         gap: false,
         more: false,
         reply_activity_until: None,
+        channel_reply_activity: Vec::new(),
     });
     assert!(matches!(
         app.remote_cancel(None).unwrap(),
@@ -314,6 +320,7 @@ fn display_cannot_execute_terminal_controls_from_a_signed_message() {
             gap: false,
             more: false,
             reply_activity_until: None,
+            channel_reply_activity: Vec::new(),
         });
     let mut terminal = Terminal::new(TestBackend::new(110, 23)).unwrap();
     terminal
@@ -654,6 +661,7 @@ fn replies_wrap_in_the_timeline_and_each_line_opens_the_message() {
         gap: false,
         more: false,
         reply_activity_until: None,
+        channel_reply_activity: Vec::new(),
     });
     app.views.insert(destination, view);
     let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
@@ -702,6 +710,7 @@ fn chat_styles_markdown_and_identifies_the_sender_without_internal_ids() {
         gap: false,
         more: false,
         reply_activity_until: None,
+        channel_reply_activity: Vec::new(),
     });
     let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
     terminal
@@ -759,6 +768,7 @@ fn chat_places_you_and_the_agent_in_bordered_bubbles_and_hides_lease_updates() {
             gap: false,
             more: false,
             reply_activity_until: None,
+            channel_reply_activity: Vec::new(),
         });
     let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
     terminal

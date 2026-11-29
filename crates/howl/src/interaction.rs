@@ -85,6 +85,8 @@ pub struct Message {
     pub in_reply_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub responder: Option<String>,
 }
 
 impl From<ChannelMessage> for Message {
@@ -100,6 +102,7 @@ impl From<ChannelMessage> for Message {
             target: None,
             in_reply_to: None,
             context_digest: None,
+            responder: item.responder.map(hex::encode),
         };
         message.text = match item.body {
             Body::Chat(text) => {
@@ -153,6 +156,8 @@ pub(crate) struct EventPage {
     pub more: bool,
     #[serde(skip)]
     pub reply_activity_until: Option<u64>,
+    #[serde(skip)]
+    pub channel_reply_activity: Vec<(Id, Id)>,
 }
 
 impl From<ChannelEvent> for Event {
@@ -396,9 +401,10 @@ impl<'a> LocalInteraction<'a> {
         let page = delivery
             .event_page(channel, direct, after, limit, public_only)
             .map_err(io::Error::other)?;
+        let now = node::unix_time()?;
         let reply_activity_until = if let Some((_, peer)) = direct {
             delivery
-                .reply_activity_until(channel, peer, node::unix_time()?)
+                .reply_activity_until(channel, peer, now)
                 .map_err(io::Error::other)?
         } else {
             None
@@ -409,6 +415,13 @@ impl<'a> LocalInteraction<'a> {
             gap: page.gap,
             more: page.more,
             reply_activity_until,
+            channel_reply_activity: if public_only {
+                delivery
+                    .channel_reply_activity(channel, now)
+                    .map_err(io::Error::other)?
+            } else {
+                Vec::new()
+            },
         })
     }
 

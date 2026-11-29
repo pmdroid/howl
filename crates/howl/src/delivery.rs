@@ -1,5 +1,6 @@
 mod budget;
 mod channel_names;
+pub(crate) mod channel_routing;
 mod integration_runs;
 mod mailbox_outbox;
 mod messages;
@@ -671,14 +672,26 @@ impl DeliveryStore {
                 _ => None,
             };
             let name = channel_text.and_then(|text| ChannelName::decode(text, now));
+            let responder =
+                channel_text.and_then(|text| channel_routing::Responder::decode(text, now));
             let chat_kind = if name.is_some() {
                 7
             } else if channel_text.is_some_and(member::is_invitation) {
                 8
+            } else if responder.is_some() {
+                9
             } else {
                 1
             };
-            let cursor = messages::record_outbound(&tx, row, recipient, now, body, chat_kind)?;
+            let cursor = messages::record_outbound(
+                &tx,
+                row,
+                recipient,
+                now,
+                body,
+                chat_kind,
+                channel_text.is_some(),
+            )?;
             if let Some(scope) = approved.and_then(|approval| approval.conversation_scope)
                 && let Some(wake_cursor) = reply_cursor
             {
@@ -692,6 +705,8 @@ impl DeliveryStore {
                 messages::record_integration(&tx, cursor, integration.actor)?;
             } else if let Some(name) = name {
                 channel_names::record(&tx, frame.stream.channel, frame.epoch, &name)?;
+            } else if let Some(responder) = responder {
+                channel_routing::record(&tx, frame.stream.channel, frame.epoch, &responder)?;
             } else if chat_kind == 1
                 && let Some(text) = channel_text
             {
@@ -1032,21 +1047,27 @@ impl DeliveryStore {
             let recipient = (kind != 6)
                 .then(|| messages::sole_recipient(bytes))
                 .flatten();
-            let name = if kind == 1 && recipient.is_none() && integration.is_none() {
-                ChannelName::decode(body, now)
-            } else {
-                None
-            };
+            let public_chat = kind == 1 && recipient.is_none() && integration.is_none();
+            let name = public_chat
+                .then(|| ChannelName::decode(body, now))
+                .flatten();
+            let responder = public_chat
+                .then(|| channel_routing::Responder::decode(body, now))
+                .flatten();
             let kind = if name.is_some() {
                 7
-            } else if kind == 1
-                && recipient.is_none()
-                && integration.is_none()
-                && member::is_invitation(body)
-            {
+            } else if public_chat && member::is_invitation(body) {
                 8
+            } else if responder.is_some() {
+                9
             } else {
                 kind
+            };
+            let (target, body) = if kind == 1 && public_chat {
+                let (responder, text) = channel_routing::split(body);
+                (responder, text)
+            } else {
+                (target, body)
             };
             tx.execute(
                 "INSERT INTO inbox (stream, message, sequence, epoch, received, expires, digest, frame, kind, target, body)
@@ -1069,6 +1090,8 @@ impl DeliveryStore {
             }
             if let Some(name) = name {
                 channel_names::record(&tx, frame.stream.channel, frame.epoch, &name)?;
+            } else if let Some(responder) = responder {
+                channel_routing::record(&tx, frame.stream.channel, frame.epoch, &responder)?;
             } else if kind == 1 {
                 if integration.is_none() {
                     tasks::record(&tx, cursor, frame.message, body)?;

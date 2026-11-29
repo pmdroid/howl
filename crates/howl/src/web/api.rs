@@ -50,6 +50,10 @@ pub(super) enum Command {
         channel: String,
         name: String,
     },
+    ChatSetResponder {
+        channel: String,
+        responder: Option<String>,
+    },
     ChatSend {
         channel: String,
         peer: Option<String>,
@@ -212,6 +216,19 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
             node::rename_channel(state, channel, name).await?;
             return Ok(json!({"name": name}));
         }
+        Command::ChatSetResponder { channel, responder } => {
+            let channel = id(&channel)?;
+            interaction.require_enrolled()?;
+            let roster = interaction.authorize(channel, ChannelPermission::Send)?;
+            let device = responder.as_deref().map(id).transpose()?;
+            let local = interaction.device()?.id;
+            if device.is_some_and(|device| device == local || !node::can_respond(&roster, &device))
+            {
+                return Err(invalid("Choose a responder with access to this channel."));
+            }
+            node::set_channel_responder(state, channel, device).await?;
+            return Ok(json!({"responder": responder}));
+        }
         Command::OpenTasks => {
             let mut channels = Vec::new();
             for channel in interaction.channels()? {
@@ -373,9 +390,12 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
                 }
                 true
             });
+            let responders: Vec<_> = page.channel_reply_activity.into_iter().map(|(message, device)| {
+                json!({"message": hex::encode(message), "device": hex::encode(device)})
+            }).collect();
             Ok(
                 json!({"events": page.events, "cursor": page.cursor, "more": page.more,
-                "gap": page.gap, "reply_activity_until": page.reply_activity_until}),
+                "gap": page.gap, "reply_activity_until": page.reply_activity_until, "channel_reply_activity": responders}),
             )
         }
         Command::Create { peers } => {
@@ -461,6 +481,7 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         | Command::ChatSend { .. }
         | Command::ChatReply { .. }
         | Command::ChatRename { .. }
+        | Command::ChatSetResponder { .. }
         | Command::OpenTasks
         | Command::TaskThread { .. }
         | Command::CreateTask { .. }
@@ -511,12 +532,14 @@ fn chat_overview(
             let unread = delivery
                 .channel_unread(channel.id)
                 .map_err(io::Error::other)?;
+            let responder = delivery.channel_responder(channel.id).map_err(io::Error::other)?
+                .filter(|setting| setting.device != [0; 32]);
             let peers: Vec<_> = channel
                 .peers
                 .into_iter()
                 .map(|peer| {
                     let id = hex::encode(peer);
-                    json!({"id": id, "name": names.get(&id)})
+                    json!({"id": id, "name": names.get(&id), "can_respond": node::can_respond(&roster, &peer)})
                 })
                 .collect();
             if roster.allows(&device.id, ChannelPermission::Send) {
@@ -541,7 +564,10 @@ fn chat_overview(
                         Some((priority.0, priority.1, json!({"id": id, "peers": eligible})));
                 }
             }
-            Ok(json!({"id": id, "name": name, "peers": peers, "unread": unread, "source": parent.map(|(id, _, _)| hex::encode(id))}))
+            Ok(json!({"id": id, "name": name, "peers": peers, "unread": unread, "source": parent.map(|(id, _, _)| hex::encode(id)),
+                "responder": responder.as_ref().map(|setting| hex::encode(setting.device)),
+                "responder_unavailable": responder.as_ref().is_some_and(|setting| !node::can_respond(&roster, &setting.device)),
+                "can_set_responder": roster.allows(&device.id, ChannelPermission::Send)}))
         })
         .collect::<io::Result<Vec<_>>>()?;
     Ok(

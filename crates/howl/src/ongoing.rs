@@ -674,7 +674,12 @@ where
                     && Instant::now() >= next_activity
                 {
                     next_activity = Instant::now() + REPLY_ACTIVITY_INTERVAL;
-                    let _ = node::queue_reply_activity(&context.state, &context.identity, thread, conversation.route(), message);
+                    let (recipient, route) = if channel_mode {
+                        (input.sender, "-")
+                    } else {
+                        (thread.peer.device, conversation.route())
+                    };
+                    let _ = node::queue_reply_activity(&context.state, &context.identity, thread.channel, recipient, route, message);
                 }
             }
         }
