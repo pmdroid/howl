@@ -240,6 +240,7 @@ impl DeliveryStore {
                  LEFT JOIN integration_events g ON g.cursor = i.id
                  WHERE substr(i.stream, 1, 32) = ?3 AND substr(i.stream, 33, 64) = ?4
                    AND i.epoch = ?5 AND i.kind = 1 AND i.body IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM channel_tasks t WHERE t.cursor = i.id)
                    AND (e.recipient = ?2 OR (e.recipient IS NULL AND ?8 IS NOT NULL AND g.actor IS ?6 AND substr(i.body,1,length(?8)) = ?8 AND length(trim(substr(i.body,length(?8)+1))) > 0))
                    AND CASE WHEN e.recipient = ?2 AND (trim(i.body) GLOB '/work *' OR trim(i.body) GLOB '/steer *' OR trim(i.body) GLOB '/cancel *')
                        THEN (g.actor IS ?6 AND NOT ?9) OR hex(g.actor) IN (SELECT value FROM json_each(?7))
@@ -330,6 +331,7 @@ impl DeliveryStore {
                  LEFT JOIN integration_events g ON g.cursor = i.id
                  WHERE substr(i.stream, 1, 32) = ?1 AND substr(i.stream, 33, 64) = ?2
                    AND i.epoch = ?3 AND i.kind = 1 AND i.body IS NOT NULL AND g.actor IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM channel_tasks t WHERE t.cursor = i.id)
                    AND i.id > (SELECT cursor FROM ongoing_threads WHERE scope = ?4)
                  ORDER BY i.id LIMIT 128",
             )?;
