@@ -729,8 +729,12 @@ pub(crate) fn queue_ongoing_reply(
         delivery,
         Destination {
             channel: thread.channel,
-            peer: Some(thread.peer.device),
-            route: parse_route(route.as_bytes())?,
+            peer: (!publication.in_channel).then_some(thread.peer.device),
+            route: if publication.in_channel {
+                None
+            } else {
+                parse_route(route.as_bytes())?
+            },
             integration: None,
         },
         Body::AgentReply(howl_envelope::AgentReply {
@@ -881,6 +885,9 @@ fn queue_frame(
             &recipients,
             attribution.actor,
         ),
+        None if peer.is_none() && recipients.len() == 1 => {
+            howl_envelope::seal_channel(routing, body.clone(), &signer, &recipients)
+        }
         None => howl_envelope::seal(routing, body.clone(), &signer, &recipients),
     }
     .map_err(io::Error::other)?;
@@ -892,35 +899,34 @@ fn queue_frame(
             .map_err(integration_error)?;
         return Ok(format!("queued {}", hex::encode(message)));
     }
-    if peer.is_none() {
-        delivery
-            .enqueue_channel_message(outbound, &sealed, &devices, body, now)
-            .map_err(io::Error::other)?;
-        return Ok(format!("queued {}", hex::encode(metadata.message_id)));
-    }
-    let route = route.map_or("-".to_owned(), |address| address.to_string());
+    let route = peer.map(|_| route.map_or("-".to_owned(), |address| address.to_string()));
     let target = devices[0];
-    match approved {
-        Some(ReplyDispatch::Wake(approved)) => {
-            delivery.enqueue_agent_reply(outbound, &sealed, target, &route, unix_time, approved)
-        }
-        Some(ReplyDispatch::Conversation(turn)) => {
+    let message = match (approved, route.as_deref()) {
+        (Some(ReplyDispatch::Wake(approved)), Some(route)) => delivery
+            .enqueue_agent_reply(outbound, &sealed, target, route, unix_time, approved)
+            .map(|()| metadata.message_id),
+        (Some(ReplyDispatch::Conversation(turn)), route) => {
             let Body::AgentReply(reply) = body else {
                 return Err(invalid("invalid conversation reply"));
             };
-            let message = delivery
-                .enqueue_ongoing_reply(outbound, &sealed, target, &route, turn, reply)
-                .map_err(io::Error::other)?;
-            return Ok(format!("queued {}", hex::encode(message)));
+            delivery.enqueue_ongoing_reply(outbound, &sealed, &devices, route, turn, reply)
         }
-        None => {
+        (None, Some(route)) => {
             let visible = (!matches!(&body, Body::CancelWake { .. } | Body::ReplyActivity { .. }))
                 .then_some(body);
-            delivery.enqueue_routed_message(outbound, &sealed, target, &route, now, visible)
+            delivery
+                .enqueue_routed_message(outbound, &sealed, target, route, now, visible)
+                .map(|()| metadata.message_id)
+        }
+        (None, None) => delivery
+            .enqueue_channel_message(outbound, &sealed, &devices, body, now)
+            .map(|()| metadata.message_id),
+        (Some(ReplyDispatch::Wake(_)), None) => {
+            return Err(invalid("wake replies require a direct recipient"));
         }
     }
     .map_err(io::Error::other)?;
-    Ok(format!("queued {}", hex::encode(metadata.message_id)))
+    Ok(format!("queued {}", hex::encode(message)))
 }
 
 fn channel_peer<'a>(
@@ -1332,6 +1338,205 @@ mod integration_tests {
     use howl_envelope::{AgentRole, Intent};
 
     use super::*;
+
+    #[test]
+    fn a_channel_turn_replies_in_the_channel_without_using_direct_history() {
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("client");
+        let agent = root.path().join("agent");
+        let human = LocalIdentity::load_or_create(&client).unwrap();
+        let responder = LocalIdentity::load_or_create(&agent).unwrap();
+        let human_cert = human.certificate();
+        let agent_cert = responder.certificate();
+        PeerTrust::open(&client)
+            .unwrap()
+            .pin(&agent_cert, &agent_cert.fingerprint())
+            .unwrap();
+        PeerTrust::open(&agent)
+            .unwrap()
+            .pin(&human_cert, &human_cert.fingerprint())
+            .unwrap();
+        let channel = Channel::create(&client, &human, &[*agent_cert.device_id()]).unwrap();
+        Channel::join(&agent, &responder, channel.manifest()).unwrap();
+        let thread = crate::delivery::OngoingThread {
+            scope: [11; 32],
+            channel: *channel.id(),
+            peer: device_for(&agent, &human_cert).unwrap(),
+            epoch: channel.epoch(),
+            origin: None,
+        };
+        let public = crate::delivery::OngoingThread {
+            scope: [12; 32],
+            ..thread
+        };
+        let mut sender = run_delivery(&client).unwrap();
+        let mut worker = run_delivery(&agent).unwrap();
+        worker.prepare_thread(thread).unwrap();
+        worker.prepare_thread(public).unwrap();
+        for (peer, text) in [
+            (Some(*agent_cert.device_id()), "private question"),
+            (None, "a plain channel post"),
+            (None, ":ask @other a different agent"),
+            (None, ":ask @codex a channel question"),
+        ] {
+            queue_frame(
+                &client,
+                &human,
+                &mut sender,
+                Destination {
+                    channel: thread.channel,
+                    peer,
+                    route: None,
+                    integration: None,
+                },
+                Body::Chat(text),
+                0,
+                None,
+            )
+            .unwrap();
+        }
+        for frame in sender
+            .claim_due(Some(thread.channel), unix_time().unwrap(), 10)
+            .unwrap()
+        {
+            let metadata = howl_envelope::inspect_unverified(&frame.frame).unwrap();
+            accept_envelope(
+                &agent,
+                &responder,
+                &mut worker,
+                &frame.frame,
+                metadata,
+                EnvelopeSource::Peer(&human_cert),
+            )
+            .unwrap();
+        }
+        let private = worker
+            .next_ongoing(thread, &[], "[]", false, None, unix_time().unwrap() as i64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(private.text, "private question");
+        worker
+            .finish_ongoing(private.id, "private answer", true)
+            .unwrap();
+        let mut wrong_audience = worker.pending_ongoing(thread.scope).unwrap().unwrap();
+        wrong_audience.in_channel = true;
+        assert!(
+            queue_ongoing_reply(
+                &agent,
+                &responder,
+                &mut worker,
+                thread,
+                "-",
+                &wrong_audience
+            )
+            .is_err()
+        );
+
+        let mut rules = crate::delivery::ChannelReplies {
+            mention: "codex".into(),
+            broadcast: false,
+        };
+        let ask = worker.next_channel_turn(public, &rules).unwrap().unwrap();
+        assert_eq!(ask.text, "a channel question");
+        assert!(ask.source == crate::delivery::OngoingSource::ChannelMessage);
+        assert!(
+            worker
+                .ongoing_history(public.scope, ask.id, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(worker.next_channel_turn(public, &rules).unwrap().is_none());
+        worker
+            .finish_ongoing(ask.id, "public answer", true)
+            .unwrap();
+        let reply = worker.pending_ongoing(public.scope).unwrap().unwrap();
+        assert!(reply.in_channel);
+        queue_ongoing_reply(&agent, &responder, &mut worker, public, "-", &reply).unwrap();
+        let frame = worker
+            .claim_due(Some(thread.channel), unix_time().unwrap(), 4)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let metadata = howl_envelope::inspect_unverified(&frame.frame).unwrap();
+        assert_eq!(metadata.intent, Intent::ChannelReply);
+        accept_envelope(
+            &client,
+            &human,
+            &mut sender,
+            &frame.frame,
+            metadata,
+            EnvelopeSource::Peer(&agent_cert),
+        )
+        .unwrap();
+        let events = sender.channel_events(thread.channel, 0, 12).unwrap();
+        assert_eq!(events.last().unwrap().recipient, None);
+        assert!(
+            matches!(&events.last().unwrap().message.body, Body::AgentReply(reply) if reply.text == "public answer")
+        );
+
+        rules.broadcast = true;
+        for body in [":ask @other a different agent", "@codex here's a broadcast"] {
+            queue_frame(
+                &client,
+                &human,
+                &mut sender,
+                Destination {
+                    channel: thread.channel,
+                    peer: None,
+                    route: None,
+                    integration: None,
+                },
+                Body::Chat(body),
+                0,
+                None,
+            )
+            .unwrap();
+        }
+        for frame in sender
+            .claim_due(Some(thread.channel), unix_time().unwrap(), 12)
+            .unwrap()
+        {
+            let metadata = howl_envelope::inspect_unverified(&frame.frame).unwrap();
+            accept_envelope(
+                &agent,
+                &responder,
+                &mut worker,
+                &frame.frame,
+                metadata,
+                EnvelopeSource::Peer(&human_cert),
+            )
+            .unwrap();
+        }
+        let post = worker.next_channel_turn(public, &rules).unwrap().unwrap();
+        assert_eq!(post.text, "@codex here's a broadcast");
+        assert!(post.source == crate::delivery::OngoingSource::BroadcastMessage);
+        worker.finish_ongoing(post.id, "", true).unwrap();
+        assert!(worker.pending_ongoing(public.scope).unwrap().is_none());
+        let history = worker
+            .ongoing_history(public.scope, i64::MAX, None)
+            .unwrap();
+        let declined = history.last().unwrap();
+        assert_eq!(declined.input, post.text);
+        assert_eq!(declined.reply.as_deref(), Some(""));
+        assert!(worker.next_channel_turn(public, &rules).unwrap().is_none());
+        assert!(
+            worker
+                .next_ongoing(
+                    thread,
+                    &[],
+                    "[]",
+                    false,
+                    Some(crate::delivery::SharedThread {
+                        name: "codex",
+                        id: [13; 32],
+                        channel_mentions: false,
+                    }),
+                    unix_time().unwrap() as i64,
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn reply_activity_crosses_the_mesh_without_entering_chat_history() {

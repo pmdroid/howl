@@ -16,7 +16,12 @@ pub fn validate_routing(routing: Routing, intent: Intent) -> Result<(), Error> {
         return Err(Error::Encoding);
     }
     match intent {
-        Intent::Chat | Intent::AgentReply | Intent::IntegrationChat | Intent::CancelWake
+        Intent::Chat
+        | Intent::AgentReply
+        | Intent::IntegrationChat
+        | Intent::CancelWake
+        | Intent::ChannelChat
+        | Intent::ChannelReply
             if routing.expires_at == 0 =>
         {
             Ok(())
@@ -124,8 +129,12 @@ pub fn unpad(intent: Intent, plaintext: &[u8]) -> Result<(Body<String>, Option<I
         .then(|| take(&mut logical))
         .transpose()?;
     let body = match intent {
-        Intent::Chat | Intent::IntegrationChat if !logical.is_empty() => Body::Chat(text(logical)?),
-        Intent::Chat | Intent::IntegrationChat => return Err(Error::Encoding),
+        Intent::Chat | Intent::IntegrationChat | Intent::ChannelChat if !logical.is_empty() => {
+            Body::Chat(text(logical)?)
+        }
+        Intent::Chat | Intent::IntegrationChat | Intent::ChannelChat => {
+            return Err(Error::Encoding);
+        }
         Intent::Wake | Intent::IntegrationWake => {
             let session = take(&mut logical)?;
             Body::Wake {
@@ -147,7 +156,7 @@ pub fn unpad(intent: Intent, plaintext: &[u8]) -> Result<(Body<String>, Option<I
             }
             Body::ReplyActivity { in_reply_to }
         }
-        Intent::AgentReply => {
+        Intent::AgentReply | Intent::ChannelReply => {
             let agent = take(&mut logical)?;
             let [role] = take(&mut logical)?;
             let role = AgentRole::try_from(role)?;
@@ -224,6 +233,8 @@ pub fn parse(frame: &[u8]) -> Result<Decoded<'_>, Error> {
         [WIRE_VERSION, 5] => Intent::IntegrationWake,
         [WIRE_VERSION, 6] => Intent::CancelWake,
         [WIRE_VERSION, 7] => Intent::ReplyActivity,
+        [WIRE_VERSION, 8] => Intent::ChannelChat,
+        [WIRE_VERSION, 9] => Intent::ChannelReply,
         _ => return Err(Error::Encoding),
     };
     let channel = take(&mut bytes)?;

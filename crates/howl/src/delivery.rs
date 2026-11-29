@@ -19,8 +19,9 @@ pub(crate) use integration_runs::{
 pub(crate) use mailbox_outbox::MAILBOX_OUTBOX_BATCH;
 pub use messages::{ChannelEvent, ChannelMessage};
 pub(crate) use ongoing::{
-    Exchange as OngoingExchange, Input as OngoingInput, Publication as OngoingPublication,
-    Schedule as OngoingSchedule, Source as OngoingSource, Thread as OngoingThread,
+    ChannelReplies, Exchange as OngoingExchange, Input as OngoingInput,
+    Publication as OngoingPublication, Schedule as OngoingSchedule, SharedThread,
+    Source as OngoingSource, Thread as OngoingThread,
 };
 pub(crate) use ongoing::{Work, WorkGrant};
 pub use wake::{WakeClaim, WakeJob, WakeState};
@@ -491,17 +492,17 @@ impl DeliveryStore {
         &mut self,
         frame: Frame,
         bytes: &[u8],
-        recipient: Device,
-        route: &str,
+        recipients: &[Device],
+        route: Option<&str>,
         turn: i64,
         reply: AgentReply<&str>,
     ) -> Result<Id> {
         self.enqueue_frames(
             frame,
             bytes,
-            &[recipient],
+            recipients,
             EnqueueTime::Conversation(frame.created_at, turn, reply),
-            Some(route),
+            route,
             Some(Body::AgentReply(reply)),
         )
     }
@@ -541,7 +542,11 @@ impl DeliveryStore {
         let (now, approved, integration, ongoing) = match time {
             EnqueueTime::Ordinary(now) => (now, None, None, None),
             EnqueueTime::Conversation(now, turn, reply) => {
-                if let Some(message) = ongoing::publication(&tx, frame, recipients[0], turn, reply)?
+                if route.is_some() && recipients.len() != 1 {
+                    return Err(Error::InvalidFrame);
+                }
+                if let Some(message) =
+                    ongoing::publication(&tx, frame, route.map(|_| recipients[0]), turn, reply)?
                 {
                     return Ok(message);
                 }
@@ -656,7 +661,8 @@ impl DeliveryStore {
         if changed != 0
             && let Some(body) = body
         {
-            let recipient = (recipients.len() == 1).then_some(recipients[0]);
+            let recipient = (recipients.len() == 1 && (route.is_some() || integration.is_some()))
+                .then_some(recipients[0]);
             let cursor = messages::record_outbound(&tx, row, recipient, now, body)?;
             if let Some(scope) = approved.and_then(|approval| approval.conversation_scope)
                 && let Some(wake_cursor) = reply_cursor

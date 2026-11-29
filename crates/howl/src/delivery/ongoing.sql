@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS ongoing_turns (
     UNIQUE (scope, source)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS ongoing_turns_by_scope ON ongoing_turns(scope, id DESC);
+CREATE TABLE IF NOT EXISTS ongoing_channel_turns (
+    turn INTEGER PRIMARY KEY REFERENCES ongoing_turns(id)
+) STRICT;
 CREATE TABLE IF NOT EXISTS ongoing_work (
     id BLOB PRIMARY KEY,
     scope BLOB NOT NULL REFERENCES ongoing_threads(scope),

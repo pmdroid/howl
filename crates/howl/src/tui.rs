@@ -694,6 +694,30 @@ impl App {
                 "Enter :task followed by a task for the selected agent.",
             ));
         }
+        if input == ":ask" {
+            return Err(invalid("Enter :ask @name followed by your message."));
+        }
+        if let Some(body) = input.strip_prefix(":ask ") {
+            let Some((channel, None)) = self.conversation() else {
+                return Err(invalid(
+                    "Open a channel before asking an agent to reply there.",
+                ));
+            };
+            let (mention, text) = body
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| invalid("Enter :ask @name followed by your message."))?;
+            let mention = mention.to_ascii_lowercase();
+            if !matches!(self.recipient(&mention)?, Some((_, Some(_)))) || text.trim().is_empty() {
+                return Err(invalid(
+                    "Enter :ask followed by a channel agent’s @name and your message.",
+                ));
+            }
+            return Ok(Some(Action::Post {
+                channel,
+                text: format!(":ask {mention} {}", text.trim_start()),
+            }));
+        }
         if let Some(command) = input.strip_prefix(':') {
             return self.command(command.to_owned().as_str());
         }
@@ -1461,7 +1485,7 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
         "Working…".into()
     } else if app.draft.is_empty() {
         match app.conversation() {
-            Some((_, None)) => "Channel chat · @name to message an agent directly".into(),
+            Some((_, None)) => "Channel chat · :ask @name to address one agent".into(),
             Some((_, Some(_))) => "Type a direct message · Enter to send".into(),
             None => "Join a channel to start chatting".into(),
         }
@@ -1691,7 +1715,7 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
         hits.0.push((area, Hit::Pane(Focus::Messages)));
         let message = &event.message;
         let mut lines = vec![chat_author(app, message), Line::default()];
-        lines.extend(markdown_lines(&message.text));
+        lines.extend(markdown_lines(chat_body(event)));
         frame.render_widget(
             Paragraph::new(Text::from(lines))
                 .block(block)
@@ -1716,7 +1740,11 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
         if inner.height == 1 {
             ListItem::new(chat_author(app, message))
         } else {
-            let mut text = chat_text(&message.text, inner.width.into(), (inner.height - 1).into());
+            let mut text = chat_text(
+                chat_body(event),
+                inner.width.into(),
+                (inner.height - 1).into(),
+            );
             text.lines.insert(0, chat_author(app, message));
             ListItem::new(text)
         }
@@ -1730,6 +1758,14 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
         items,
         Some(view.selected),
     );
+}
+
+fn chat_body(event: &Event) -> &str {
+    let text = &event.message.text;
+    if event.recipient.is_none() && event.message.role.is_none() && text.starts_with(":ask @") {
+        return text.strip_prefix(":ask ").unwrap_or(text);
+    }
+    text
 }
 
 fn chat_author(app: &App, message: &Message) -> Line<'static> {

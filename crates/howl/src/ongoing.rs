@@ -25,7 +25,10 @@ use tokio::{
 
 use crate::{
     channel::Channel,
-    delivery::{DeliveryStore, Id, OngoingInput, OngoingSchedule, OngoingSource, OngoingThread},
+    delivery::{
+        ChannelReplies, DeliveryStore, Id, OngoingInput, OngoingSchedule, OngoingSource,
+        OngoingThread, SharedThread,
+    },
     enrollment::ChannelPermission,
     identity::{LocalIdentity, PeerTrust, StateDirectory},
     managed_acp::{Harness, ManagedSession},
@@ -36,6 +39,7 @@ use crate::{
 const TICK: Duration = Duration::from_secs(1);
 const TURN_LIMIT: Duration = Duration::from_secs(120);
 const REPLY_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
+const NO_CHANNEL_REPLY: &str = "HOWL_NO_REPLY";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +59,7 @@ struct Conversation {
     peer: Id,
     integration: Option<String>,
     shared_thread: Option<String>,
+    channel_replies: Option<ChannelReplies>,
     route: Option<String>,
     repository: PathBuf,
     revision: String,
@@ -107,6 +112,14 @@ impl Conversation {
             .is_some_and(|name| !valid_thread_name(name))
         {
             return Err(invalid("invalid shared thread name"));
+        }
+        if let Some(rules) = &mut self.channel_replies {
+            if origin.is_some() || !valid_thread_name(&rules.mention) {
+                return Err(invalid(
+                    "channel replies require a human conversation and a valid mention name",
+                ));
+            }
+            rules.mention.make_ascii_lowercase();
         }
         if self.work_control_from.len() > 4
             || (!self.work_control_from.is_empty() && (!self.work || origin.is_some()))
@@ -313,6 +326,16 @@ where
         .collect();
     for ((conversation, origin), group) in conversations.into_iter().zip(shared_groups) {
         let conversation = Arc::new(conversation);
+        if conversation.channel_replies.is_some() {
+            threads.spawn(run(
+                context.clone(),
+                conversation.clone(),
+                origin,
+                None,
+                true,
+                stopping.clone(),
+            ));
+        }
         if conversation.work {
             threads.spawn(work::serve(
                 context.clone(),
@@ -326,6 +349,7 @@ where
             conversation,
             origin,
             group,
+            false,
             stopping.clone(),
         ));
     }
@@ -347,11 +371,17 @@ async fn run<F>(
     conversation: Arc<Conversation>,
     origin: Option<Id>,
     group: Option<Id>,
+    channel_mode: bool,
     mut stopping: watch::Receiver<bool>,
 ) -> io::Result<()>
 where
     F: Fn() -> io::Result<Harness> + Send + Sync + 'static,
 {
+    let channel_rules = if channel_mode {
+        conversation.channel_replies.as_ref()
+    } else {
+        None
+    };
     let directory = StateDirectory::open(&context.state)?;
     let mut delivery =
         node::open_delivery(&context.state, &directory, &context.identity.certificate())?;
@@ -377,7 +407,7 @@ where
             _ = tick.tick() => {},
         }
         let thread = match authorized(&context, &conversation, origin) {
-            Ok(thread) => thread,
+            Ok(thread) => scoped_thread(thread, channel_mode),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 close(&mut session).await;
                 stop_turns(&cancel_turns, &mut turns).await?;
@@ -420,17 +450,30 @@ where
             )
         });
         let now = i64::try_from(node::unix_time()?).map_err(io::Error::other)?;
-        let Some(input) = delivery
-            .next_ongoing(
+        let input = if let Some(rules) = channel_rules {
+            delivery.next_channel_turn(thread, rules)
+        } else {
+            delivery.next_ongoing(
                 thread,
                 &schedules,
                 &delegates,
                 conversation.forwards_work_commands,
-                conversation.shared_thread.as_deref().zip(shared),
+                conversation
+                    .shared_thread
+                    .as_deref()
+                    .zip(shared)
+                    .map(|(name, id)| SharedThread {
+                        name,
+                        id,
+                        channel_mentions: !conversation
+                            .channel_replies
+                            .as_ref()
+                            .is_some_and(|rules| rules.broadcast),
+                    }),
                 now,
             )
-            .map_err(io::Error::other)?
-        else {
+        };
+        let Some(input) = input.map_err(io::Error::other)? else {
             continue;
         };
         if conversation.work
@@ -474,11 +517,15 @@ where
             if !reusable || result.is_err() {
                 close(&mut current).await;
             }
+            let broadcast = input.source == OngoingSource::BroadcastMessage;
             let (text, success) = match result {
+                Ok(text) if broadcast && text.trim() == NO_CHANNEL_REPLY => (String::new(), true),
                 Ok(text) => (text, true),
                 Err(error) => {
                     eprintln!("Howl conversation failed. {error}");
-                    let message = if error.kind() == io::ErrorKind::InvalidInput
+                    let message = if broadcast {
+                        String::new()
+                    } else if error.kind() == io::ErrorKind::InvalidInput
                         && error.to_string().starts_with("Howl context: ")
                     {
                         error.to_string()
@@ -560,6 +607,17 @@ fn authorized<F>(
     })
 }
 
+fn scoped_thread(mut thread: OngoingThread, channel_mode: bool) -> OngoingThread {
+    if channel_mode {
+        thread.scope = Sha256::new()
+            .chain_update(b"howl/channel-conversation/v1\0")
+            .chain_update(thread.scope)
+            .finalize()
+            .into();
+    }
+    thread
+}
+
 async fn turn<F>(
     context: &AgentContext<F>,
     conversation: &Conversation,
@@ -571,6 +629,7 @@ async fn turn<F>(
 where
     F: Fn() -> io::Result<Harness>,
 {
+    let channel_mode = input.source.in_channel();
     let run = async {
         let text = context::build(context, conversation, thread, input).await?;
         if session.is_none() {
@@ -578,7 +637,7 @@ where
                 Snapshot::from_repository(&conversation.repository, &conversation.revision)
                     .map_err(io::Error::other)?;
             let mut harness = (context.harness)()?;
-            if conversation.work || !conversation.peers.is_empty() {
+            if !channel_mode && (conversation.work || !conversation.peers.is_empty()) {
                 harness = harness.with_work_tools(WorkTools::new(
                     context.state.clone(),
                     thread,
@@ -613,7 +672,7 @@ where
             _ = stopping.changed() => return Err(io::ErrorKind::Interrupted.into()),
             result = &mut run => return result,
             _ = guard.tick() => {
-                if authorized(context, conversation, thread.origin)?.scope != thread.scope {
+                if scoped_thread(authorized(context, conversation, thread.origin)?, channel_mode).scope != thread.scope {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 if let Some(message) = input.reply_activity
