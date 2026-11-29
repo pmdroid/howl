@@ -147,6 +147,7 @@ fn cursor_deduplicates_reconnect_and_permission_loss_clears_the_view() {
             device: Err(invalid("Unavailable")),
             channels: Err(io::ErrorKind::PermissionDenied.into()),
             peer_labels: BTreeMap::new(),
+            skills: Skills::default(),
         }),
         view: Some(ViewUpdate {
             project: None,
@@ -176,6 +177,7 @@ fn removed_direct_peer_cannot_reroute_an_unsent_draft_to_the_channel() {
         catalog: Some(Catalog {
             device: Err(invalid("Unavailable")),
             peer_labels: BTreeMap::new(),
+            skills: Skills::default(),
             channels: Ok(vec![ChannelSummary {
                 id: CHANNEL,
                 peers: Vec::new(),
@@ -523,6 +525,37 @@ fn composer_starts_in_channel_chat_and_clicking_a_suggestion_opens_a_dm() {
 }
 
 #[test]
+fn skills_complete_with_tab_and_mouse_without_changing_the_destination() {
+    let repository = tempfile::tempdir().unwrap();
+    for name in ["review", "release"] {
+        let folder = repository.path().join(".agents/skills").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), "Test skill instructions").unwrap();
+    }
+    let mut app = app();
+    app.project_skills
+        .insert(CHANNEL, Skills::project(repository.path()));
+    app.insert("Use $rev");
+    key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.draft, "Use $review ");
+    assert_eq!(app.conversation(), Some((CHANNEL, None)));
+
+    app.open_conversation((CHANNEL, Some(PEER)));
+    app.draft = "Please $re".into();
+    click(&mut app, |hit| matches!(hit, Hit::Skill(0)));
+    assert_eq!(app.draft, "Please $release ");
+    assert_eq!(app.conversation(), Some((CHANNEL, Some(PEER))));
+
+    let other_channel = [3; 32];
+    app.channels.push(ChannelSummary {
+        id: other_channel,
+        peers: Vec::new(),
+    });
+    app.draft = format!("{} $rev", app.destination_label((other_channel, None)));
+    assert!(app.skill_suggestions().is_empty());
+}
+
+#[test]
 fn catalog_names_appear_in_the_header_and_direct_messages() {
     let mut app = app();
     let local = [8; 32];
@@ -542,6 +575,7 @@ fn catalog_names_appear_in_the_header_and_direct_messages() {
                 (hex::encode(local), "Mac mini".into()),
                 (hex::encode(PEER), "Claude Code".into()),
             ]),
+            skills: Skills::default(),
         }),
         view: None,
         delivery: None,
