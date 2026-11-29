@@ -401,7 +401,9 @@ async function readNetwork(request: Request, env: Env) {
   if (!current) return reply(null, 409);
   const member = await approvedPeer(env, session);
   const names = member
-    ? await env.DB.prepare("SELECT device, name FROM control_members WHERE github_id = ?")
+    ? await env.DB.prepare(
+        "SELECT device, name FROM control_members WHERE github_id = ? AND name IS NOT NULL",
+      )
         .bind(session.github_id)
         .all<{ device: string; name: string }>()
     : null;

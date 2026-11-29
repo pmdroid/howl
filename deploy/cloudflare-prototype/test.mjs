@@ -402,6 +402,13 @@ test("Native publishing Worker", async (t) => {
       const renamedView = await status(signed(alice, "/v1/network", "network-read"), 200);
       assert.equal(renamedView.device_names[bob.id], "Linux device");
       assert.deepEqual(renamedView.snapshot, snapshot);
+      await db
+        .prepare("UPDATE control_members SET name = NULL WHERE github_id = ? AND device = ?")
+        .bind(43, stranger.id)
+        .run();
+      const unnamedView = await status(signed(stranger, "/v1/network", "network-read"), 200);
+      assert.deepEqual(unnamedView.device_names, {});
+      assert.equal(unnamedView.snapshot.devices[0].peer, stranger.peer);
       const unwanted = device();
       const rejected = await link(unwanted, "Declined", ownerHeaders);
       await status(
