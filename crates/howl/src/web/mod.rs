@@ -124,8 +124,12 @@ impl api::Command {
 
 const INDEX: &str = include_str!("../../web/src/index.html");
 const SCRIPT: &str = include_str!("../../web/dist/app.js");
-const STYLE: &str = include_str!("../../web/src/app.css");
-const LICENSE: &str = include_str!("../../web/dist/REACT-LICENSE");
+const STYLE: &str = include_str!("../../web/dist/app.css");
+const LICENSE: &str = concat!(
+    include_str!("../../web/dist/REACT-LICENSE"),
+    "\n\n",
+    include_str!("../../web/dist/UI-LICENSES"),
+);
 
 fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, content_type)], body)

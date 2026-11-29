@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { Chat } from "./chat";
 import { DeviceApprovals } from "./device-approvals";
 
 type Device = { id: string; certificate: string; fingerprint: string };
@@ -14,7 +15,7 @@ type Repository = { commit: string; selection: string };
 
 const fragment = window.location.hash.slice(1);
 if (/^[a-f0-9]{64}$/.test(fragment)) sessionStorage.setItem("howl.session", fragment);
-if (fragment) history.replaceState(null, "", window.location.pathname);
+if (fragment) history.replaceState(null, "", window.location.pathname + window.location.search);
 const session = sessionStorage.getItem("howl.session");
 
 async function api<T>(action: string, fields: Record<string, unknown> = {}): Promise<T> {
@@ -324,8 +325,9 @@ function App() {
 }
 
 const devicesPage = window.location.pathname === "/devices";
+const toolsPage = new URLSearchParams(window.location.search).has("tools");
 if (devicesPage) document.title = "Device approvals · Howl";
 createRoot(document.getElementById("root")!).render(
   !session ? <main className="locked"><h1>Howl</h1><p>Open the session link printed by <code>howl web</code>.</p></main>
-    : devicesPage ? <DeviceApprovals api={api} /> : <App />
+    : devicesPage ? <DeviceApprovals api={api} /> : toolsPage ? <App /> : <Chat api={api} />
 );
