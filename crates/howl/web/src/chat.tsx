@@ -165,8 +165,8 @@ export function Chat({ api }: { api: Api }) {
   const destination = peer ? name(peer.id) : channel ? taskTitle(channel.id) : "Channels";
 
   useEffect(() => {
-    if (stick.current) end.current?.scrollIntoView({ block: "nearest" });
-  }, [timeline?.messages, showTasks]);
+    if (stick.current) end.current?.scrollIntoView({ block: "end" });
+  }, [timeline?.messages, showTasks, pane?.kind]);
 
   function select(id: string, person?: string) {
     setChannel(id);
@@ -211,16 +211,16 @@ export function Chat({ api }: { api: Api }) {
       <a href="/?tools=1" className="chat-tools">Device tools</a>
     </header>
     <aside className="chat-sidebar" aria-label="Conversations">
-      <Button type="button" variant="ghost" className="chat-nav-item" aria-current={activity && !showTasks ? "page" : undefined}
+      <Button type="button" variant="ghost" className="chat-nav-item justify-start" aria-current={activity && !showTasks ? "page" : undefined}
         onClick={() => { setActivity(true); setShowTasks(false); setPeer(undefined); setPane(undefined); setNav(false); stick.current = true; }}>Activity</Button>
-      <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
+      <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav justify-between" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
       <h2>Channels</h2>
-      <nav aria-label="Channels">{channels.map(item => <Button type="button" variant="ghost" className="chat-nav-item" key={item.id}
+      <nav aria-label="Channels">{channels.map(item => <Button type="button" variant="ghost" className="chat-nav-item justify-between" key={item.id}
         aria-current={!activity && !showTasks && !peer && item.id === channel?.id ? "page" : undefined} onClick={() => select(item.id)} title={item.id}>
         <code>{taskTitle(item.id)}</code><span>{item.peers.length + 1}</span>
       </Button>)}</nav>
       {Boolean(channel?.peers.length) && <><h2>Direct messages</h2><nav aria-label="Direct messages">
-        {channel?.peers.map(person => <Button type="button" variant="ghost" className="chat-nav-item" key={person.id} aria-current={!activity && !showTasks && peer?.id === person.id ? "page" : undefined}
+        {channel?.peers.map(person => <Button type="button" variant="ghost" className="chat-nav-item justify-start" key={person.id} aria-current={!activity && !showTasks && peer?.id === person.id ? "page" : undefined}
           onClick={() => select(channel.id, person.id)}>{name(person.id)}</Button>)}
       </nav></>}
     </aside>
