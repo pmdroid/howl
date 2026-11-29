@@ -654,8 +654,11 @@ where
             if (thread.origin.is_none() && conversation.channel_replies.is_some())
                 || (!channel_mode && !conversation.peers.is_empty())
             {
-                let work_thread = authorized(context, conversation, thread.origin)?;
-                if scoped_thread(work_thread, channel_mode).scope != thread.scope {
+                let work_thread = scoped_thread(
+                    authorized(context, conversation, thread.origin)?,
+                    channel_mode,
+                );
+                if work_thread.scope != thread.scope {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 harness = harness.with_work_tools(WorkTools::new(
