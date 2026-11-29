@@ -9,7 +9,15 @@ use deadpool_postgres::{Manager, Pool};
 use howl_control_plane::{
     ControlPlane, EnrollmentPin, Error, GitHub, Id, Result, migrate, pin_enrollment,
 };
-use tokio_postgres::{Config, NoTls, config::Host};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
+use tokio_postgres::{
+    Config, NoTls,
+    config::{Host, SslMode},
+};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use zeroize::Zeroizing;
 
 #[tokio::main]
@@ -25,22 +33,7 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
-    let url = Zeroizing::new(required("HOWL_CONTROL_DATABASE_URL")?);
-    let config: Config = url.parse().map_err(|_| Error::Configuration)?;
-    if config.get_hosts().is_empty()
-        || config.get_hostaddrs().iter().any(|ip| !ip.is_loopback())
-        || !config.get_hosts().iter().all(|host| match host {
-            Host::Tcp(host) => host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
-            #[cfg(unix)]
-            Host::Unix(path) => path.is_absolute(),
-        })
-    {
-        return Err(Error::Configuration);
-    }
-    let pool = Pool::builder(Manager::new(config, NoTls))
-        .max_size(12)
-        .build()
-        .map_err(|_| Error::Configuration)?;
+    let pool = database_pool()?;
     match args.as_slice() {
         [] => {}
         [flag] if flag == "--migrate" => return migrate(&pool).await,
@@ -90,6 +83,53 @@ async fn run() -> Result<()> {
     axum::serve(listener, control.router())
         .await
         .map_err(|_| Error::Internal)
+}
+
+fn database_pool() -> Result<Pool> {
+    let url = Zeroizing::new(required("HOWL_CONTROL_DATABASE_URL")?);
+    let mut config: Config = url.parse().map_err(|_| Error::Configuration)?;
+    if config.get_hosts().is_empty() {
+        return Err(Error::Configuration);
+    }
+    let manager = if let Some(ca) = env::var_os("HOWL_CONTROL_DATABASE_CA") {
+        let mut roots = RootCertStore::empty();
+        for certificate in CertificateDer::pem_file_iter(ca).map_err(|_| Error::Configuration)? {
+            roots
+                .add(certificate.map_err(|_| Error::Configuration)?)
+                .map_err(|_| Error::Configuration)?;
+        }
+        if roots.is_empty()
+            || !config
+                .get_hosts()
+                .iter()
+                .all(|host| matches!(host, Host::Tcp(_)))
+        {
+            return Err(Error::Configuration);
+        }
+        let tls =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| Error::Configuration)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        config.ssl_mode(SslMode::Require);
+        Manager::new(config, MakeRustlsConnect::new(tls))
+    } else {
+        if config.get_hostaddrs().iter().any(|ip| !ip.is_loopback())
+            || !config.get_hosts().iter().all(|host| match host {
+                Host::Tcp(host) => host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+                #[cfg(unix)]
+                Host::Unix(path) => path.is_absolute(),
+            })
+        {
+            return Err(Error::Configuration);
+        }
+        Manager::new(config, NoTls)
+    };
+    Pool::builder(manager)
+        .max_size(12)
+        .build()
+        .map_err(|_| Error::Configuration)
 }
 
 fn required(name: &str) -> Result<String> {
