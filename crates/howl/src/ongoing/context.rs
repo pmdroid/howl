@@ -60,7 +60,7 @@ fn format_prompt(
     let task_guidance = if conversation.channel_replies.is_some()
         && conversation.integration.is_none()
     {
-        " Use task_thread to find or read channel tasks, request a lease, and post progress or completion. Begin work after the task owner confirms the lease."
+        " Use task_thread to read tasks and claim a lease. To delegate an accepted task to an isolated worker, call start_work with its task ID and lease ID. Howl reports the worker's progress and result in that task thread."
     } else {
         ""
     };

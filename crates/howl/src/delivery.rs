@@ -24,7 +24,7 @@ pub(crate) use ongoing::{
     Publication as OngoingPublication, Schedule as OngoingSchedule, SharedThread,
     Source as OngoingSource, Thread as OngoingThread,
 };
-pub(crate) use ongoing::{Work, WorkGrant};
+pub(crate) use ongoing::{Work, WorkGrant, WorkTask};
 pub use wake::{WakeClaim, WakeJob, WakeState};
 pub(crate) use webhook_queue::{WebhookAttempt, WebhookEventKind, WebhookFilter, WebhookOutcome};
 
