@@ -157,11 +157,18 @@ dd { margin: 0 0 .6rem; }
 .chat-sidebar .chat-nav-item { min-height: 2.15rem; width: 100%; text-align: left; border-color: transparent; background: transparent; overflow-wrap: anywhere; padding: .45rem .55rem; font: 550 .88rem var(--chat-mono); }
 .chat-sidebar .chat-nav-item:hover { background: var(--chat-raised); }
 .chat-sidebar .chat-nav-item[aria-current] { background: #263449; border-color: #465b79; color: #d1e9ff; }
-.chat-nav-item span, .chat-nav-item > code + span { color: var(--chat-dim); font: .76rem var(--chat-mono); }
+.chat-channel code { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chat-channel[data-unread="true"] code { font-weight: 750; }
+.chat-channel[data-unread="true"]::after { content: ""; flex: none; width: .46rem; height: .46rem; border-radius: 50%; background: var(--chat-accent); margin-inline-end: .15rem; }
 .chat-sidebar .chat-tasks-nav { border-color: var(--chat-line); }
 .chat-main, .chat-pane { display: flex; min-height: 0; min-width: 0; flex-direction: column; }
 .chat-heading, .chat-pane > header { flex: none; min-height: 3.4rem; padding: .55rem 1rem; border-bottom: 1px solid var(--chat-line); }
 .chat-heading h1 { font: 680 1.12rem var(--chat-mono); letter-spacing: -.025em; overflow-wrap: anywhere; }
+.chat-rename { display: grid; grid-template-columns: minmax(0, 19rem) auto; align-items: end; justify-content: start; gap: .55rem; padding: .75rem 1rem; border-bottom: 1px solid var(--chat-line); background: var(--chat-side); }
+.chat-rename label { color: var(--chat-dim); font: .8rem var(--chat-mono); }
+.chat-rename input { min-width: 0; min-height: 2rem; padding: .28rem .5rem; border-color: #536480; background: var(--chat-bg); color: var(--chat-text); caret-color: var(--chat-accent); }
+.chat-rename-actions { display: flex; gap: .4rem; }
+.chat-rename .chat-error { grid-column: 1 / -1; }
 .chat-pane h2, .chat-task-group h2 { margin: 0; font: 680 .93rem var(--chat-mono); }
 .chat-working { display: inline-flex; gap: .42rem; align-items: center; color: #b7f7cf; font: .82rem var(--chat-mono); }
 .chat-working::before { content: ""; width: .5rem; height: .5rem; border-radius: 50%; background: #7deca5; }

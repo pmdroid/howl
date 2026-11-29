@@ -6,7 +6,7 @@ import { Textarea } from "./components/ui/textarea";
 
 type Api = <T>(action: string, fields?: Record<string, unknown>) => Promise<T>;
 type Peer = { id: string; name: string | null };
-type Channel = { id: string; peers: Peer[] };
+type Channel = { id: string; name: string; peers: Peer[]; unread: number | null };
 type Overview = { device: string; enrolled: boolean; channels: Channel[] };
 type Message = { channel: string; cursor: number; message: string; sender: string; text: string; time: number; role: string | null; in_reply_to?: string; integration?: string };
 type Page = { events: Omit<Message, "channel">[]; cursor: number; reply_activity_until: number | null; gap: boolean; more: boolean };
@@ -21,7 +21,7 @@ const short = (id: string) => id.slice(0, 8);
 const time = (seconds: number) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const problem = (reason: unknown) => reason instanceof Error ? reason.message : "Howl could not complete the request.";
 
-function usePoll<T>(load: () => Promise<T>, key: string, delay: number) {
+function usePoll<T>(load: () => Promise<T>, key: string, delay: number, revision = 0) {
   const [snapshot, setSnapshot] = useState<{ key: string; data?: T; error?: string }>();
   const read = useRef(load);
   read.current = load;
@@ -40,7 +40,7 @@ function usePoll<T>(load: () => Promise<T>, key: string, delay: number) {
     };
     void update();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [key, delay]);
+  }, [key, delay, revision]);
   return snapshot?.key === key ? snapshot : undefined;
 }
 
@@ -137,14 +137,48 @@ function TaskStatus({ task }: { task: Task }) {
   return <Badge variant="outline" className="chat-state" data-state={state}>{state}</Badge>;
 }
 
+function RenameChannel({ name, save, close }: { name: string; save: (name: string) => Promise<void>; close: () => void }) {
+  const [value, setValue] = useState(name);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  return <form className="chat-rename" onSubmit={async event => {
+    event.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      await save(value);
+      close();
+    } catch (reason) {
+      setError(problem(reason));
+      setSaving(false);
+    }
+  }} onKeyDown={event => { if (event.key === "Escape" && !saving) close(); }}>
+    <label>
+      Channel name
+      <input autoFocus required spellCheck={false} disabled={saving} value={value} onChange={event => setValue(event.target.value)} />
+    </label>
+    <div className="chat-rename-actions">
+      <Button type="button" variant="ghost" disabled={saving} onClick={close}>Cancel</Button>
+      <Button type="submit" disabled={saving || !value.trim()}>{saving ? "Saving…" : "Save"}</Button>
+    </div>
+    {error && <p className="chat-error" role="alert">{error}</p>}
+  </form>;
+}
+
 export function Chat({ api }: { api: Api }) {
-  const overview = usePoll(() => api<Overview>("chat_overview"), "overview", 4000);
+  const [overviewRevision, setOverviewRevision] = useState(0);
+  const overview = usePoll(() => api<Overview>("chat_overview"), "overview", 4000, overviewRevision);
   const [channelId, setChannel] = useState("");
   const [peerId, setPeer] = useState<string>();
   const [showTasks, setShowTasks] = useState(false);
   const [activity, setActivity] = useState(true);
   const [pane, setPane] = useState<Pane>();
   const [nav, setNav] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [atLatest, setAtLatest] = useState(true);
+  const [seen, setSeen] = useState<Record<string, number>>({});
+  const renameButton = useRef<HTMLButtonElement>(null);
   const end = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const channels = overview?.data?.channels ?? [];
@@ -152,21 +186,46 @@ export function Chat({ api }: { api: Api }) {
   const peer = channel?.peers.find(item => item.id === peerId);
   const timeline = useTimeline(api, showTasks ? "" : activity ? channels.map(item => item.id).join(",") : channel?.id ?? "", activity ? undefined : peer?.id);
   const messages = timeline?.messages ?? [];
+  const selected = !activity && !showTasks && !peer ? channel : undefined;
+  const latest = messages.at(-1)?.cursor ?? 0;
   const tasks = usePoll(() => api<{ channels: TaskGroup[] }>("open_tasks"), showTasks ? "tasks" : "", 2500);
   const thread = usePoll(() => api<{ thread: TaskThread }>("task_thread", {
     channel: pane?.kind === "task" ? pane.channel : "", task: pane?.kind === "task" ? pane.id : "",
   }), pane?.kind === "task" ? `${pane.channel}/${pane.id}` : "", 1500);
   const names = new Map(channels.flatMap(item => item.peers.map(person => [person.id, person.name] as const)));
+  const channelNames = new Map(channels.map(item => [item.id, item.name]));
   const device = overview?.data?.device;
   const name = (id: string) => id === device ? "You" : names.get(id) ?? `Device ${short(id)}`;
   const author = (message: Message) => message.integration ? "Integration" : message.role === "task_update" ? "Task update" : name(message.sender);
   const openCount = tasks?.data?.channels.reduce((count, group) => count + group.tasks.length, 0);
-  const taskTitle = (id: string) => `#${short(id)}`;
-  const destination = peer ? name(peer.id) : channel ? taskTitle(channel.id) : "Channels";
+  const channelTitle = (id: string) => `#${channelNames.get(id) ?? `channel-${short(id)}`}`;
+  const destination = peer ? name(peer.id) : channel ? channelTitle(channel.id) : "Channels";
 
   useEffect(() => {
     if (stick.current) end.current?.scrollIntoView({ block: "end" });
   }, [timeline?.messages, showTasks, pane?.kind]);
+
+  useEffect(() => {
+    if (!selected?.unread || selected.unread <= (seen[selected.id] ?? 0) || selected.unread > latest || !atLatest || nav) return;
+    let pending = false;
+    const mark = async () => {
+      if (pending || document.hidden || (pane && window.matchMedia("(max-width: 820px)").matches)) return;
+      pending = true;
+      try {
+        await api("chat_read", { channel: selected.id, through: latest });
+        setSeen(previous => ({ ...previous, [selected.id]: Math.max(previous[selected.id] ?? 0, latest) }));
+      } catch {
+        pending = false;
+      }
+    };
+    void mark();
+    document.addEventListener("visibilitychange", mark);
+    window.addEventListener("resize", mark);
+    return () => {
+      document.removeEventListener("visibilitychange", mark);
+      window.removeEventListener("resize", mark);
+    };
+  }, [api, selected, seen, latest, atLatest, nav, pane]);
 
   function select(id: string, person?: string) {
     setChannel(id);
@@ -175,7 +234,9 @@ export function Chat({ api }: { api: Api }) {
     setActivity(false);
     setPane(undefined);
     setNav(false);
+    setRenaming(false);
     stick.current = true;
+    setAtLatest(true);
   }
 
   function open(message: Message) {
@@ -212,13 +273,18 @@ export function Chat({ api }: { api: Api }) {
     </header>
     <aside className="chat-sidebar" aria-label="Conversations">
       <Button type="button" variant="ghost" className="chat-nav-item justify-start" aria-current={activity && !showTasks ? "page" : undefined}
-        onClick={() => { setActivity(true); setShowTasks(false); setPeer(undefined); setPane(undefined); setNav(false); stick.current = true; }}>Activity</Button>
-      <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav justify-between" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
+        onClick={() => { setActivity(true); setShowTasks(false); setPeer(undefined); setPane(undefined); setNav(false); setRenaming(false); stick.current = true; }}>Activity</Button>
+      <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav justify-between" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); setRenaming(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
       <h2>Channels</h2>
-      <nav aria-label="Channels">{channels.map(item => <Button type="button" variant="ghost" className="chat-nav-item justify-between" key={item.id}
-        aria-current={!activity && !showTasks && !peer && item.id === channel?.id ? "page" : undefined} onClick={() => select(item.id)} title={item.id}>
-        <code>{taskTitle(item.id)}</code><span>{item.peers.length + 1}</span>
-      </Button>)}</nav>
+      <nav aria-label="Channels">{channels.map(item => {
+        const unread = (item.unread ?? 0) > (seen[item.id] ?? 0);
+        return <Button type="button" variant="ghost" className="chat-nav-item chat-channel justify-between" key={item.id}
+          aria-current={item.id === selected?.id ? "page" : undefined} data-unread={unread}
+          aria-label={unread ? `${channelTitle(item.id)}, unread messages` : undefined}
+          onClick={() => select(item.id)} title={channelTitle(item.id)}>
+          <code>{channelTitle(item.id)}</code>
+        </Button>;
+      })}</nav>
       {Boolean(channel?.peers.length) && <><h2>Direct messages</h2><nav aria-label="Direct messages">
         {channel?.peers.map(person => <Button type="button" variant="ghost" className="chat-nav-item justify-start" key={person.id} aria-current={!activity && !showTasks && peer?.id === person.id ? "page" : undefined}
           onClick={() => select(channel.id, person.id)}>{name(person.id)}</Button>)}
@@ -227,12 +293,20 @@ export function Chat({ api }: { api: Api }) {
     <section className="chat-main" aria-label={heading}>
       <header className="chat-heading"><h1>{heading}</h1>
         {!activity && !showTasks && peer && timeline?.working && <span role="status" className="chat-working">Working</span>}
+        {selected && <Button ref={renameButton} type="button" variant="outline" aria-expanded={renaming}
+          onClick={() => setRenaming(!renaming)}>Rename</Button>}
       </header>
+      {selected && renaming && <RenameChannel key={selected.id} name={selected.name}
+        save={async value => {
+          await api("chat_rename", { channel: selected.id, name: value });
+          setOverviewRevision(version => version + 1);
+        }}
+        close={() => { setRenaming(false); renameButton.current?.focus(); }} />}
       {overview?.error && <p className="chat-error" role="alert">{overview.error}</p>}
       {showTasks ? <div className="chat-stream">
         {tasks?.error && <p className="chat-error" role="alert">{tasks.error}</p>}
         {tasks?.data ? (openCount ? tasks.data.channels.map(group => group.tasks.length > 0 && <section className="chat-task-group" key={group.channel}>
-          <h2>{taskTitle(group.channel)}</h2>
+          <h2>{channelTitle(group.channel)}</h2>
           {group.tasks.map(item => <Button type="button" variant="outline" className="chat-task-row h-auto min-w-0 justify-between whitespace-normal text-left" key={item.task} onClick={() => setPane({ kind: "task", id: item.task, channel: group.channel })}>
             <span>{item.text}</span> <TaskStatus task={item} />
           </Button>)}
@@ -243,19 +317,20 @@ export function Chat({ api }: { api: Api }) {
         <div className="chat-stream" aria-label="Messages" onScroll={event => {
           const list = event.currentTarget;
           stick.current = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+          setAtLatest(stick.current);
         }}>
           {timeline?.error && <p className="chat-error" role="alert">{timeline.error}</p>}
           {timeline?.gap && <p className="chat-empty">Some older messages have expired.</p>}
           {!messages.length && !timeline?.error && <p className="chat-empty">{timeline ? "No messages yet." : "Loading messages…"}</p>}
           {messages.map(message => <article className="chat-message" data-own={!activity && !message.integration && message.role !== "task_update" && message.sender === device} key={message.cursor}>
-            <header><strong>{author(message)}</strong>{activity && <Button type="button" variant="link" size="xs" className="chat-context" onClick={() => select(message.channel)}>{taskTitle(message.channel)}</Button>}<time>{time(message.time)}</time></header>
+            <header><strong>{author(message)}</strong>{activity && <Button type="button" variant="link" size="xs" className="chat-context" onClick={() => select(message.channel)}>{channelTitle(message.channel)}</Button>}<time>{time(message.time)}</time></header>
             <Text text={message.text} />
             <Button type="button" variant="link" className="chat-thread-link" onClick={() => open(message)}>{message.role === "task" || message.role === "task_update" ? "Open task" : "Open thread"}</Button>
           </article>)}
           <div ref={end} />
         </div>
-        {activity && <label className="chat-channel-picker">Post to <select value={channel.id} onChange={event => setChannel(event.target.value)}>{channels.map(item => <option value={item.id} key={item.id}>{taskTitle(item.id)}</option>)}</select></label>}
-        <Composer key={`${channel.id}/${activity ? "activity" : peer?.id ?? ""}`} destination={activity ? taskTitle(channel.id) : destination} canCreate={!peer} send={async (text, createTask) => {
+        {activity && <label className="chat-channel-picker">Post to <select value={channel.id} onChange={event => setChannel(event.target.value)}>{channels.map(item => <option value={item.id} key={item.id}>{channelTitle(item.id)}</option>)}</select></label>}
+        <Composer key={`${channel.id}/${activity ? "activity" : peer?.id ?? ""}`} destination={destination} canCreate={!peer} send={async (text, createTask) => {
           if (createTask) {
             const result = await api<{ task: string }>("create_task", { channel: channel.id, text });
             setPane({ kind: "task", id: result.task, channel: channel.id });
