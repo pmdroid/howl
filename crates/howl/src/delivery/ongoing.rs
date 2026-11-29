@@ -54,7 +54,7 @@ pub(crate) struct SharedThread<'a> {
     pub channel_mentions: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct ChannelReplies {
     pub mention: String,
 }
@@ -109,15 +109,16 @@ impl Exchange {
 }
 
 impl DeliveryStore {
-    pub(crate) fn prepare_thread(&self, thread: Thread) -> Result<()> {
+    pub(crate) fn prepare_thread(&self, thread: Thread, include_history: bool) -> Result<()> {
         self.connection.execute(
             "INSERT OR IGNORE INTO ongoing_threads (scope, channel, peer, epoch, cursor)
-             VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(id), 0) FROM inbox))",
+             VALUES (?1, ?2, ?3, ?4, CASE WHEN ?5 THEN 0 ELSE (SELECT COALESCE(MAX(id), 0) FROM inbox) END)",
             params![
                 thread.scope,
                 thread.channel,
                 thread.peer.encode(),
-                thread.epoch.to_be_bytes()
+                thread.epoch.to_be_bytes(),
+                include_history
             ],
         )?;
         self.connection.execute(
@@ -296,6 +297,7 @@ impl DeliveryStore {
         &mut self,
         thread: Thread,
         rules: &ChannelReplies,
+        members: Option<&[Id]>,
     ) -> Result<Option<Input>> {
         let tx = self
             .connection
@@ -303,10 +305,10 @@ impl DeliveryStore {
         let mut scanned = None;
         let message = {
             let mut statement = tx.prepare(
-                "SELECT i.id, i.message, i.body FROM inbox i
+                "SELECT i.id, i.message, i.body, substr(i.stream, 33, 64) FROM inbox i
                  JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 0 AND e.recipient IS NULL
                  LEFT JOIN integration_events g ON g.cursor = i.id
-                 WHERE substr(i.stream, 1, 32) = ?1 AND substr(i.stream, 33, 64) = ?2
+                 WHERE substr(i.stream, 1, 32) = ?1 AND (?5 OR substr(i.stream, 33, 64) = ?2)
                    AND i.epoch = ?3 AND i.kind = 1 AND i.body IS NOT NULL AND g.actor IS NULL
                    AND NOT EXISTS (SELECT 1 FROM channel_tasks t WHERE t.cursor = i.id)
                    AND i.id > (SELECT cursor FROM ongoing_threads WHERE scope = ?4)
@@ -316,14 +318,19 @@ impl DeliveryStore {
                 thread.channel,
                 thread.peer.encode(),
                 thread.epoch.to_be_bytes(),
-                thread.scope
+                thread.scope,
+                members.is_some()
             ])?;
             let mut selected = None;
             while let Some(row) = rows.next()? {
                 scanned = Some(row.get::<_, i64>(0)?);
+                let sender = Device::decode(row.get(3)?).device;
+                if members.is_some_and(|members| !members.contains(&sender)) {
+                    continue;
+                }
                 let text: String = row.get(2)?;
                 if let Some(instruction) = channel_instruction(&text, &rules.mention) {
-                    selected = Some((row.get::<_, Id>(1)?, instruction.to_owned()));
+                    selected = Some((row.get::<_, Id>(1)?, instruction.to_owned(), sender));
                     break;
                 }
             }
@@ -335,7 +342,7 @@ impl DeliveryStore {
                 params![thread.scope, cursor],
             )?;
         }
-        let Some((message, text)) = message else {
+        let Some((message, text, sender)) = message else {
             tx.commit()?;
             return Ok(None);
         };
@@ -345,13 +352,19 @@ impl DeliveryStore {
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO ongoing_channel_turns VALUES (?1)", [id])?;
+        if members.is_some() {
+            tx.execute(
+                "INSERT INTO ongoing_turn_context (turn, sender) VALUES (?1, ?2)",
+                params![id, sender],
+            )?;
+        }
         tx.commit()?;
         Ok(Some(Input {
             github_pull_requests: None,
             id,
             message,
             shared: None,
-            sender: thread.peer.device,
+            sender,
             source: Source::ChannelMessage,
             text,
             reply_activity: None,
@@ -565,8 +578,8 @@ mod tests {
         };
         let shared = Some(first.scope);
         let store = DeliveryStore::open(&path, &[9; 32], local).unwrap();
-        store.prepare_thread(first).unwrap();
-        store.prepare_thread(second).unwrap();
+        store.prepare_thread(first, false).unwrap();
+        store.prepare_thread(second, false).unwrap();
         let mut shared_turns = Vec::new();
         for number in 1..=38u8 {
             let scope = if number % 2 == 0 {
@@ -713,7 +726,7 @@ mod tests {
             text: "Check in".into(),
         }];
         let mut store = DeliveryStore::open(&path, &[9; 32], local).unwrap();
-        store.prepare_thread(thread).unwrap();
+        store.prepare_thread(thread, false).unwrap();
         assert!(
             store
                 .next_ongoing(thread, &schedules, None, 10)
@@ -723,7 +736,7 @@ mod tests {
         drop(store);
 
         let mut store = DeliveryStore::open(&path, &[9; 32], local).unwrap();
-        store.prepare_thread(thread).unwrap();
+        store.prepare_thread(thread, false).unwrap();
         let turn = store
             .next_ongoing(thread, &schedules, None, 500)
             .unwrap()
@@ -772,7 +785,7 @@ mod tests {
         };
         let shared = [8; 32];
         let mut store = DeliveryStore::open(&dir.path().join("test.db"), &[1; 32], local).unwrap();
-        store.prepare_thread(thread).unwrap();
+        store.prepare_thread(thread, false).unwrap();
         for index in 1..=2u8 {
             let message = [index; 32];
             store.connection.execute("INSERT INTO ongoing_turns(scope,source,scheduled,input,finished,result,sent) VALUES (?1,?2,0,?3,1,'queued',?2)",params![thread.scope,message,format!("question {index}")]).unwrap();
@@ -886,8 +899,8 @@ mod tests {
             ..owner
         };
         let mut store = DeliveryStore::open(&dir.path().join("db"), &[9; 32], local).unwrap();
-        store.prepare_thread(owner).unwrap();
-        store.prepare_thread(bot).unwrap();
+        store.prepare_thread(owner, false).unwrap();
+        store.prepare_thread(bot, false).unwrap();
         let stream = super::super::Stream {
             channel: owner.channel,
             sender: local,

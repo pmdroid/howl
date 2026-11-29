@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use crate::{
-    channel::Channel,
+    channel::{Channel, member},
     delivery::{
         ACK_LENGTH, ACK_TAG, Acknowledgment, AdmissionTime, ApprovedAgentReply, ChannelName,
         DeliveryStore, Device, Frame, IntegrationDelivery, IntegrationDispatch, IntegrationRun,
@@ -535,7 +535,7 @@ fn queue(
     }
     let address = Destination {
         channel: *channel,
-        peer: (!post).then_some(*peer),
+        audience: (!post).then_some(*peer).into(),
         route,
         integration: None,
     };
@@ -686,11 +686,57 @@ fn enable_grant(
     Ok("granted".to_owned())
 }
 
-struct Destination {
+enum Audience<'a> {
+    Channel,
+    Direct(Id),
+    Selected(&'a [Id]),
+}
+
+impl From<Option<Id>> for Audience<'_> {
+    fn from(peer: Option<Id>) -> Self {
+        peer.map_or(Self::Channel, Self::Direct)
+    }
+}
+
+struct Destination<'a> {
     channel: Id,
-    peer: Option<Id>,
+    audience: Audience<'a>,
     route: Option<SocketAddr>,
     integration: Option<IntegrationSource>,
+}
+
+pub(crate) fn create_member_channel(
+    state: &Path,
+    identity: &LocalIdentity,
+    source: Id,
+    name: &str,
+    nonce: [u8; 16],
+    peers: &[Id],
+) -> io::Result<Channel> {
+    let roster = Channel::load(state, identity, &source)?;
+    let channel = member::create(state, identity, &roster, name, nonce, peers)?;
+    let directory = StateDirectory::open(state)?;
+    let _lock = directory.lock("member-channel-create.lock")?;
+    if state.join(member::filename(channel.id())).try_exists()? {
+        return Channel::load(state, identity, channel.id());
+    }
+    let mut delivery = open_delivery(state, &directory, &identity.certificate())?;
+    queue_frame(
+        state,
+        identity,
+        &mut delivery,
+        Destination {
+            channel: source,
+            audience: Audience::Selected(peers),
+            route: None,
+            integration: None,
+        },
+        Body::Chat(&member::invitation(&channel)),
+        0,
+        None,
+    )?;
+    member::persist(state, &channel)?;
+    Ok(channel)
 }
 
 fn publish_channel_name(
@@ -719,7 +765,7 @@ fn publish_channel_name(
         delivery,
         Destination {
             channel: *channel.id(),
-            peer: None,
+            audience: Audience::Channel,
             route: None,
             integration: None,
         },
@@ -770,7 +816,7 @@ pub(crate) fn queue_task_event(
         delivery,
         Destination {
             channel,
-            peer: None,
+            audience: Audience::Channel,
             route: None,
             integration: None,
         },
@@ -813,7 +859,7 @@ pub fn queue_agent_reply(
         delivery,
         Destination {
             channel,
-            peer: Some(recipient),
+            audience: Audience::Direct(recipient),
             route: parse_route(route.as_bytes())?,
             integration: None,
         },
@@ -839,7 +885,9 @@ pub(crate) fn queue_ongoing_reply(
         delivery,
         Destination {
             channel: thread.channel,
-            peer: (!publication.in_channel).then_some(thread.peer.device),
+            audience: (!publication.in_channel)
+                .then_some(thread.peer.device)
+                .into(),
             route: if publication.in_channel {
                 None
             } else {
@@ -875,7 +923,7 @@ pub(crate) fn queue_reply_activity(
         &mut delivery,
         Destination {
             channel: thread.channel,
-            peer: Some(thread.peer.device),
+            audience: Audience::Direct(thread.peer.device),
             route: parse_route(route.as_bytes())?,
             integration: None,
         },
@@ -890,14 +938,14 @@ fn queue_frame(
     state: &Path,
     identity: &LocalIdentity,
     delivery: &mut DeliveryStore,
-    destination: Destination,
+    destination: Destination<'_>,
     body: Body<&str>,
     lifetime: u16,
     approved: Option<ReplyDispatch<'_>>,
 ) -> io::Result<String> {
     let Destination {
         channel,
-        peer,
+        audience,
         route,
         integration,
     } = destination;
@@ -912,14 +960,20 @@ fn queue_frame(
             "local device lacks the required signed channel permission",
         ));
     }
-    let peers = match peer {
-        Some(peer) => vec![channel_peer(
+    let direct = matches!(audience, Audience::Direct(_));
+    let selected = matches!(audience, Audience::Selected(_));
+    let peers = match audience {
+        Audience::Direct(peer) => vec![channel_peer(
             &roster,
             &local,
             &peer,
             ChannelPermission::Receive,
         )?],
-        None => roster
+        Audience::Selected(peers) => peers
+            .iter()
+            .map(|peer| channel_peer(&roster, &local, peer, ChannelPermission::Receive))
+            .collect::<io::Result<Vec<_>>>()?,
+        Audience::Channel => roster
             .members()
             .iter()
             .filter(|peer| {
@@ -995,7 +1049,7 @@ fn queue_frame(
             &recipients,
             attribution.actor,
         ),
-        None if peer.is_none() && recipients.len() == 1 => {
+        None if selected || (!direct && recipients.len() == 1) => {
             howl_envelope::seal_channel(routing, body.clone(), &signer, &recipients)
         }
         None => howl_envelope::seal(routing, body.clone(), &signer, &recipients),
@@ -1009,7 +1063,7 @@ fn queue_frame(
             .map_err(integration_error)?;
         return Ok(format!("queued {}", hex::encode(message)));
     }
-    let route = peer.map(|_| route.map_or("-".to_owned(), |address| address.to_string()));
+    let route = direct.then(|| route.map_or("-".to_owned(), |address| address.to_string()));
     let target = devices[0];
     let message = match (approved, route.as_deref()) {
         (Some(ReplyDispatch::Wake(approved)), Some(route)) => delivery
@@ -1267,6 +1321,25 @@ pub(crate) fn accept_envelope(
         howl_envelope::open(bytes, &policy, &secret)
     }
     .map_err(io::Error::other)?;
+    let invitation = if let Body::Chat(text) = &opened.body
+        && opened.integration.is_none()
+        && member::is_invitation(text)
+    {
+        if opened.metadata.intent != howl_envelope::Intent::ChannelChat {
+            return Err(forbidden(
+                "channel invitations require encrypted channel delivery",
+            ));
+        }
+        Some(member::receive(
+            state,
+            identity,
+            roster.id(),
+            peer.device_id(),
+            text,
+        )?)
+    } else {
+        None
+    };
     delivery
         .set_epoch(*roster.id(), roster.epoch())
         .map_err(io::Error::other)?;
@@ -1296,7 +1369,7 @@ pub(crate) fn accept_envelope(
     } else {
         AdmissionTime::Known(now)
     };
-    delivery
+    let receipt = delivery
         .accept_payload(
             metadata,
             bytes,
@@ -1305,7 +1378,11 @@ pub(crate) fn accept_envelope(
             opened.integration,
             identity.signing_key(),
         )
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    if let Some(channel) = invitation {
+        member::persist(state, &channel)?;
+    }
+    Ok(receipt)
 }
 
 pub(crate) fn history_delivery(
@@ -1481,8 +1558,8 @@ mod integration_tests {
         };
         let mut sender = run_delivery(&client).unwrap();
         let mut worker = run_delivery(&agent).unwrap();
-        worker.prepare_thread(thread).unwrap();
-        worker.prepare_thread(public).unwrap();
+        worker.prepare_thread(thread, false).unwrap();
+        worker.prepare_thread(public, false).unwrap();
         for (peer, text) in [
             (Some(*agent_cert.device_id()), "private question"),
             (None, "a plain channel post"),
@@ -1495,7 +1572,7 @@ mod integration_tests {
                 &mut sender,
                 Destination {
                     channel: thread.channel,
-                    peer,
+                    audience: peer.into(),
                     route: None,
                     integration: None,
                 },
@@ -1545,7 +1622,10 @@ mod integration_tests {
         let rules = crate::delivery::ChannelReplies {
             mention: "codex".into(),
         };
-        let ask = worker.next_channel_turn(public, &rules).unwrap().unwrap();
+        let ask = worker
+            .next_channel_turn(public, &rules, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(ask.text, "a channel question");
         assert!(ask.source == crate::delivery::OngoingSource::ChannelMessage);
         assert!(
@@ -1554,7 +1634,12 @@ mod integration_tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(worker.next_channel_turn(public, &rules).unwrap().is_none());
+        assert!(
+            worker
+                .next_channel_turn(public, &rules, None)
+                .unwrap()
+                .is_none()
+        );
         worker
             .finish_ongoing(ask.id, "public answer", true)
             .unwrap();
@@ -1611,7 +1696,7 @@ mod integration_tests {
                 &mut sender,
                 Destination {
                     channel: thread.channel,
-                    peer: None,
+                    audience: Audience::Channel,
                     route: None,
                     integration: None,
                 },
@@ -1636,7 +1721,10 @@ mod integration_tests {
             )
             .unwrap();
         }
-        let post = worker.next_channel_turn(public, &rules).unwrap().unwrap();
+        let post = worker
+            .next_channel_turn(public, &rules, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(post.text, "Can @codex, please check this?");
         assert!(post.source == crate::delivery::OngoingSource::ChannelMessage);
         let recent = worker
@@ -1648,7 +1736,12 @@ mod integration_tests {
             )
         );
         assert!(!recent.iter().any(|event| event.message == post.message));
-        assert!(worker.next_channel_turn(public, &rules).unwrap().is_none());
+        assert!(
+            worker
+                .next_channel_turn(public, &rules, None)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             worker
                 .next_ongoing(
@@ -1695,7 +1788,7 @@ mod integration_tests {
         let mut human_store = run_delivery(&client).unwrap();
         let mut agent_store = run_delivery(&agent).unwrap();
         let peer = device_for(&client, &responder_cert).unwrap();
-        agent_store.prepare_thread(thread).unwrap();
+        agent_store.prepare_thread(thread, false).unwrap();
         let now = unix_time().unwrap();
         queue_frame(
             &client,
@@ -1703,7 +1796,7 @@ mod integration_tests {
             &mut human_store,
             Destination {
                 channel: thread.channel,
-                peer: Some(peer.device),
+                audience: Audience::Direct(peer.device),
                 route: None,
                 integration: None,
             },

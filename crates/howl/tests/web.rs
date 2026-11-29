@@ -553,6 +553,117 @@ async fn enrolled_chat_separates_direct_messages_and_uses_shared_tasks() {
 }
 
 #[tokio::test]
+async fn named_channel_is_delivered_only_to_selected_members() {
+    use ed25519_dalek::SigningKey;
+    use howl::{enrollment::hosted, identity::LocalIdentity, node};
+
+    let directory = tempfile::tempdir().unwrap();
+    let states = ["creator", "invited", "excluded"].map(|name| directory.path().join(name));
+    let signer = SigningKey::from_bytes(&[71; 32]);
+    let home = [72; 32];
+    let mut network = hosted::Network::account_owned(
+        &SigningKey::from_bytes(&[73; 32]),
+        &SigningKey::from_bytes(&[74; 32]),
+        &signer,
+    )
+    .unwrap();
+    for state in &states {
+        let candidate = hosted::candidate(state, &network.authority, &network.designation).unwrap();
+        network = network.admit(home, &signer, &candidate).unwrap();
+    }
+    for state in &states {
+        hosted::apply(state, home, &network).unwrap();
+    }
+    let devices = states.each_ref().map(|state| {
+        hex::encode(
+            LocalIdentity::load_or_create(state)
+                .unwrap()
+                .certificate()
+                .device_id(),
+        )
+    });
+    let nodes = states
+        .each_ref()
+        .map(|state| start(state, &["mesh", "run"], "Ready "));
+    for (state, (_, lines)) in states.iter().zip(&nodes) {
+        let route = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("Listening "))
+            .unwrap();
+        let hint = node::export_hint(state, route.parse().unwrap()).unwrap();
+        for other in states.iter().filter(|other| *other != state) {
+            node::import_hint(other, &hint).unwrap();
+        }
+    }
+    let [(_alice_web, alice), (_bob_web, bob), (_carol_web, carol)] =
+        states.each_ref().map(|state| Browser::start(state));
+    let source = hex::encode(home);
+    let choices = alice.api(json!({"action":"chat_overview"})).await["invite_source"].clone();
+    assert_eq!(choices["id"], source);
+    assert_eq!(choices["peers"].as_array().unwrap().len(), 2);
+    let request = json!({
+        "action":"chat_create", "source":source, "nonce":"12345678901234567890123456789012",
+        "name":"#release-notes", "peers":[devices[1]]
+    });
+    let created = alice.api(request.clone()).await;
+    let channel = created["id"].as_str().unwrap();
+    assert_eq!(created["name"], "release-notes");
+    assert_eq!(alice.api(request).await, created);
+    let bob_choice = tokio::time::timeout(WAIT, async {
+        loop {
+            let view = bob.api(json!({"action":"chat_overview"})).await;
+            if let Some(record) = view["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == channel)
+            {
+                break record.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bob_choice["name"], "release-notes");
+    assert_eq!(bob_choice["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(bob_choice["peers"][0]["id"], devices[0]);
+    assert_eq!(bob_choice["unread"], Value::Null);
+    let source_page = bob
+        .api(json!({"action":"chat_events", "channel":source, "after":0}))
+        .await;
+    assert_eq!(source_page["events"], json!([]));
+
+    alice
+        .api(json!({"action":"chat_send", "channel":channel, "text":"Private release update"}))
+        .await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let page = bob
+                .api(json!({"action":"chat_events", "channel":channel, "after":0}))
+                .await;
+            if page["events"][0]["text"] == "Private release update" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let carol_channels = carol.api(json!({"action":"chat_overview"})).await;
+    assert_eq!(carol_channels["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(carol_channels["channels"][0]["id"], source);
+    let rejected = carol
+        .request(json!({"action":"chat_events", "channel":channel, "after":0}))
+        .header(header::ORIGIN, &carol.origin)
+        .bearer_auth(&carol.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(rejected.status().is_client_error());
+}
+
+#[tokio::test]
 async fn https_approval_origin_serves_only_device_actions() {
     let directory = tempfile::tempdir().unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
