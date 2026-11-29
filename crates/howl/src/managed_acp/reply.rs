@@ -1,6 +1,7 @@
 use std::{io, sync::Mutex};
 
 use agent_client_protocol::{v1::schema as v1, v2::schema as v2};
+use serde::Serialize;
 use tokio::sync::{broadcast, oneshot};
 
 use super::Event;
@@ -61,25 +62,22 @@ impl ReplyBuffer {
     fn receive(&mut self, event: &Event) -> io::Result<()> {
         match event {
             Event::Update(update) => {
-                if let v1::SessionUpdate::AgentMessageChunk(chunk) = &update.update
-                    && let v1::ContentBlock::Text(text) = &chunk.content
-                {
-                    append(&mut self.v1, &text.text)?;
+                if let v1::SessionUpdate::AgentMessageChunk(chunk) = &update.update {
+                    match &chunk.content {
+                        v1::ContentBlock::Text(text) => append(&mut self.v1, &text.text)?,
+                        block => append_attachment(&mut self.v1, block)?,
+                    }
                 }
             }
             Event::UpdateV2(update) => match &update.update {
                 v2::SessionUpdate::AgentMessageChunk(chunk) => {
-                    if let v2::ContentBlock::Text(text) = &chunk.content {
-                        append(self.message(&chunk.message_id)?, &text.text)?;
-                    }
+                    append_v2(self.message(&chunk.message_id)?, &chunk.content)?;
                 }
                 v2::SessionUpdate::AgentMessage(message) if !message.content.is_undefined() => {
                     let current = self.message(&message.message_id)?;
                     current.clear();
                     for block in message.content.value().into_iter().flatten() {
-                        if let v2::ContentBlock::Text(text) = block {
-                            append(current, &text.text)?;
-                        }
+                        append_v2(current, block)?;
                     }
                 }
                 _ => return Ok(()),
@@ -124,6 +122,70 @@ impl ReplyBuffer {
     }
 }
 
+fn append_v2(output: &mut String, block: &v2::ContentBlock) -> io::Result<()> {
+    match block {
+        v2::ContentBlock::Text(text) => append(output, &text.text),
+        _ => append_attachment(output, block),
+    }
+}
+
+fn append_attachment(output: &mut String, block: &impl Serialize) -> io::Result<()> {
+    let block = serde_json::to_value(block).map_err(io::Error::other)?;
+    let kind = block["type"].as_str().unwrap_or("attachment");
+    let resource = if kind == "resource" {
+        &block["resource"]
+    } else {
+        &block
+    };
+    let mut entry = String::from("\n\n");
+    let title = match kind {
+        "resource" | "resource_link" => "File",
+        "image" => "Image",
+        "audio" => "Audio",
+        _ => "Attachment",
+    };
+    entry.push_str(title);
+    if let Some(name) = resource["name"]
+        .as_str()
+        .or_else(|| resource["uri"].as_str())
+    {
+        entry.push_str(": ");
+        entry.extend(
+            name.chars()
+                .take(200)
+                .map(|ch| if ch.is_control() { ' ' } else { ch }),
+        );
+    }
+    if let Some(mime) = resource["mimeType"].as_str() {
+        entry.push_str(" (");
+        entry.extend(mime.chars().take(80).filter(|ch| !ch.is_control()));
+        entry.push(')');
+    }
+    if let Some(uri) = resource["uri"].as_str()
+        && resource["name"].as_str().is_some_and(|name| name != uri)
+    {
+        entry.push('\n');
+        entry.extend(uri.chars().take(200).filter(|ch| !ch.is_control()));
+    }
+    if let Some(contents) = resource["text"].as_str() {
+        entry.push('\n');
+        for line in contents.lines() {
+            entry.push_str("\n    ");
+            entry.push_str(line);
+        }
+    }
+    let budget = (MAX_REPLY / 2).saturating_sub(output.len());
+    if budget >= 12 {
+        let end = entry.floor_char_boundary(budget - 6);
+        output.push_str(&entry[..end]);
+        if end < entry.len() {
+            output.push_str("…");
+        }
+        output.push_str("\n\n");
+    }
+    Ok(())
+}
+
 fn append(output: &mut String, text: &str) -> io::Result<()> {
     if output.len() + text.len() > MAX_REPLY {
         return Err(invalid("agent reply exceeds the workflow limit"));
@@ -145,6 +207,60 @@ mod tests {
             "session",
             v1::SessionUpdate::AgentMessageChunk(v1::ContentChunk::new(text.into())),
         )))
+    }
+
+    #[test]
+    fn v1_embedded_files_and_markdown_appear_without_agent_thoughts() {
+        let mut reply = ReplyBuffer::default();
+        reply
+            .receive(&text_event("**Example**\n\n```rust\nfn main() {}\n```"))
+            .unwrap();
+        let file = serde_json::from_value(serde_json::json!({
+            "type": "resource",
+            "resource": { "uri": "file:///example.rs", "mimeType": "text/plain", "text": "first\nsecond\n" }
+        })).unwrap();
+        for event in [
+            v1::SessionUpdate::AgentThoughtChunk(v1::ContentChunk::new("private reasoning".into())),
+            v1::SessionUpdate::AgentMessageChunk(v1::ContentChunk::new(file)),
+        ] {
+            reply
+                .receive(&Event::Update(Box::new(v1::SessionNotification::new(
+                    "session", event,
+                ))))
+                .unwrap();
+        }
+        let text = reply.finish().unwrap();
+        assert!(text.contains("```rust\nfn main() {}\n```"));
+        assert!(text.contains("File: file:///example.rs (text/plain)"));
+        assert!(text.contains("    first\n    second"));
+        assert!(!text.contains("private reasoning"));
+    }
+
+    #[test]
+    fn v2_final_content_replaces_streamed_text_and_keeps_file_links() {
+        let mut reply = ReplyBuffer::default();
+        let file = serde_json::from_value(serde_json::json!({
+            "type": "resource_link",
+            "name": "summary.md",
+            "uri": "https://example.test/summary.md"
+        }))
+        .unwrap();
+        for update in [
+            v2::SessionUpdate::AgentMessageChunk(v2::ContentChunk::new("draft".into(), "reply")),
+            v2::SessionUpdate::AgentMessage(
+                v2::AgentMessage::new("reply").content(vec!["Final summary".into(), file]),
+            ),
+        ] {
+            reply
+                .receive(&Event::UpdateV2(Box::new(
+                    v2::UpdateSessionNotification::new("session", update),
+                )))
+                .unwrap();
+        }
+        let text = reply.finish().unwrap();
+        assert!(text.starts_with("Final summary"));
+        assert!(text.contains("File: summary.md\nhttps://example.test/summary.md"));
+        assert!(!text.contains("draft"));
     }
 
     #[test]
