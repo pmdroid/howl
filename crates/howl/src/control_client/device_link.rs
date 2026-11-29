@@ -1,7 +1,4 @@
-use std::{
-    io::{IsTerminal, Write},
-    process::Stdio,
-};
+use std::io::{IsTerminal, Write};
 
 use super::*;
 use crate::enrollment::hosted::{self, Candidate};
@@ -88,23 +85,8 @@ fn show_link(
         println!("Name {name}");
     }
     io::stdout().flush()?;
-    if io::stdout().is_terminal() && env::var_os("HOWL_NO_BROWSER").is_none() {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        if let Ok(mut child) = std::process::Command::new(opener)
-            .arg(link.as_str())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+    if io::stdout().is_terminal() {
+        crate::browser::open(&link);
     }
     Ok(())
 }
