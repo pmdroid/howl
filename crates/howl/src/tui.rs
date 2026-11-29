@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use howl_envelope::{AgentRole, Id};
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Constraint, Layout, Position, Rect},
+    layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap},
@@ -110,6 +110,9 @@ impl ConversationView {
                 continue;
             }
             self.cursor = event.cursor;
+            if event.message.role == Some("task_update") && !event.message.text.contains('\n') {
+                continue;
+            }
             self.events.push_back(event);
             if self.events.len() > MAX_EVENTS {
                 self.events.pop_front();
@@ -1878,9 +1881,9 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
             if !lines.is_empty() {
                 lines.push(Line::default());
             }
+            let alignment = chat_alignment(app, &item.message);
             lines.push(chat_author(app, &item.message));
-            lines.push(Line::default());
-            lines.extend(markdown_lines(chat_body(item)));
+            lines.extend(markdown_lines(chat_body(item)).map(|line| line.alignment(alignment)));
         }
         frame.render_widget(
             Paragraph::new(Text::from(lines))
@@ -1913,9 +1916,13 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
                 } else {
                     body
                 },
-                inner.width.into(),
+                bubble_width(inner.width.into()),
                 (inner.height - 1).into(),
             );
+            let alignment = chat_alignment(app, message);
+            for line in &mut text.lines {
+                line.alignment = Some(alignment);
+            }
             text.lines.insert(0, chat_author(app, message));
             ListItem::new(text)
         }
@@ -1933,6 +1940,9 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
 
 fn chat_body(event: &Event) -> &str {
     let text = &event.message.text;
+    if matches!(event.message.role, Some("task" | "task_update")) {
+        return text.split_once('\n').map_or(text, |(_, text)| text);
+    }
     if event.recipient.is_none() && event.message.role.is_none() && text.starts_with(":ask @") {
         return text.strip_prefix(":ask ").unwrap_or(text);
     }
@@ -1943,6 +1953,15 @@ fn chat_author(app: &App, message: &Message) -> Line<'static> {
     let name = app.chat_sender(message);
     let color = if name == "You" { MUTED } else { ACCENT };
     Line::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
+        .alignment(chat_alignment(app, message))
+}
+
+fn chat_alignment(app: &App, message: &Message) -> Alignment {
+    if app.chat_sender(message) == "You" {
+        Alignment::Right
+    } else {
+        Alignment::Left
+    }
 }
 
 fn markdown_lines(text: &str) -> impl Iterator<Item = Line<'static>> {

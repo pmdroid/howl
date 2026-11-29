@@ -91,26 +91,12 @@ pub(crate) struct WorkGrant {
     pub selection: Id,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WorkTask {
-    pub task: Id,
-    pub lease: Id,
-}
-
 pub(crate) struct Work {
     pub commit: String,
     pub selection: Id,
     pub remaining: u64,
     pub id: Id,
     pub instruction: String,
-    pub task: Option<WorkTask>,
-}
-
-pub(crate) struct WorkTaskResult {
-    pub run: Id,
-    pub task: WorkTask,
-    pub completed: bool,
-    pub text: String,
 }
 
 pub(crate) struct Publication {
@@ -175,8 +161,7 @@ impl DeliveryStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let completed = tx.query_row(
-            "SELECT id, result FROM ongoing_work WHERE scope = ?1 AND result IS NOT NULL AND reported = 0
-             AND NOT EXISTS (SELECT 1 FROM ongoing_work_tasks WHERE run = id) ORDER BY rowid LIMIT 1",
+            "SELECT id, result FROM ongoing_work WHERE scope = ?1 AND result IS NOT NULL AND reported = 0 ORDER BY rowid LIMIT 1",
             [thread.scope], |row| Ok((row.get::<_, Id>(0)?, row.get::<_, String>(1)?)),
         ).optional()?;
         let peer_reply = tx.query_row(
@@ -523,50 +508,17 @@ impl DeliveryStore {
         instruction: &str,
         grant: &WorkGrant,
     ) -> Result<Id> {
-        self.queue_work_bound(scope, key, instruction, grant, None)
-    }
-
-    pub(crate) fn queue_task_work(
-        &mut self,
-        scope: Id,
-        key: &str,
-        instruction: &str,
-        grant: &WorkGrant,
-        task: WorkTask,
-    ) -> Result<Id> {
-        self.queue_work_bound(scope, key, instruction, grant, Some(task))
-    }
-
-    fn queue_work_bound(
-        &mut self,
-        scope: Id,
-        key: &str,
-        instruction: &str,
-        grant: &WorkGrant,
-        task: Option<WorkTask>,
-    ) -> Result<Id> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx.query_row(
             "SELECT id, instruction = ?3 AND (state IN ('completed','failed','cancelled') OR EXISTS (
                  SELECT 1 FROM ongoing_work_grants WHERE run = id AND policy = ?4
-             )) AND t.task IS ?5 AND t.lease IS ?6
-             FROM ongoing_work LEFT JOIN ongoing_work_tasks t ON t.run = id WHERE scope = ?1 AND request_key = ?2",
-            params![scope, key, instruction, grant.policy, task.map(|link| link.task), task.map(|link| link.lease)],
-            |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
+             )) FROM ongoing_work WHERE scope = ?1 AND request_key = ?2",
+            params![scope, key, instruction, grant.policy], |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
         ).optional()?;
         if let Some((id, same)) = existing {
             return if same { Ok(id) } else { Err(Error::Conflict) };
-        }
-        if let Some(task) = task
-            && tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM ongoing_work_tasks WHERE task = ?1 AND lease = ?2)",
-                params![task.task, task.lease],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            return Err(Error::Conflict);
         }
         let active: u32 = tx.query_row(
             "SELECT COUNT(*) FROM ongoing_work WHERE scope = ?1 AND state IN ('queued', 'running')",
@@ -594,12 +546,6 @@ impl DeliveryStore {
             params![id, scope, key, instruction])?;
         tx.execute("INSERT INTO ongoing_work_grants(run, policy, revision, selection) VALUES (?1, ?2, ?3, ?4)",
             params![id, grant.policy, grant.commit, grant.selection])?;
-        if let Some(task) = task {
-            tx.execute(
-                "INSERT INTO ongoing_work_tasks VALUES (?1, ?2, ?3)",
-                params![id, task.task, task.lease],
-            )?;
-        }
         tx.commit()?;
         Ok(id)
     }
@@ -610,6 +556,19 @@ impl DeliveryStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let had_task_workers = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ongoing_work_tasks')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if had_task_workers {
+            tx.execute(
+                "UPDATE ongoing_work SET reported = 1, cancelled = 1,
+                 state = CASE WHEN state IN ('queued','running') THEN 'cancelled' ELSE state END
+                 WHERE id IN (SELECT run FROM ongoing_work_tasks)",
+                [],
+            )?;
+        }
         tx.execute("UPDATE ongoing_work SET state = 'cancelled', cancelled = 1,
             result = 'Work ' || lower(hex(id)) || ' authorization was revoked.'
             WHERE state IN ('queued','running') AND NOT EXISTS (
@@ -633,11 +592,10 @@ impl DeliveryStore {
         )?;
         let work = tx
             .query_row(
-                "SELECT w.id, w.instruction, g.revision, g.selection, w.queued_at + 900 - unixepoch(), t.task, t.lease
-             FROM ongoing_work w JOIN ongoing_work_grants g ON w.id = g.run
-             LEFT JOIN ongoing_work_tasks t ON t.run = w.id
-             WHERE w.scope = ?1 AND g.policy = ?2 AND w.state = 'queued' AND w.queued_at + 900 > unixepoch()
-             ORDER BY w.rowid LIMIT 1",
+                "SELECT id, instruction, revision, selection, queued_at + 900 - unixepoch()
+             FROM ongoing_work JOIN ongoing_work_grants ON id = run
+             WHERE scope = ?1 AND policy = ?2 AND state = 'queued' AND queued_at + 900 > unixepoch()
+             ORDER BY ongoing_work.rowid LIMIT 1",
                 params![scope, policy],
                 |row| {
                     Ok(Work {
@@ -646,8 +604,6 @@ impl DeliveryStore {
                         commit: row.get(2)?,
                         selection: row.get(3)?,
                         remaining: u64::from(row.get::<_, u32>(4)?),
-                        task: row.get::<_, Option<Id>>(5)?.zip(row.get::<_, Option<Id>>(6)?)
-                            .map(|(task, lease)| WorkTask { task, lease }),
                     })
                 },
             )
@@ -660,37 +616,6 @@ impl DeliveryStore {
         }
         tx.commit()?;
         Ok(work)
-    }
-
-    pub(crate) fn task_work_results(&self, scope: Id, policy: Id) -> Result<Vec<WorkTaskResult>> {
-        let mut statement = self.connection.prepare(
-            "SELECT w.id, t.task, t.lease, w.state = 'completed', w.result
-             FROM ongoing_work w JOIN ongoing_work_tasks t ON t.run = w.id
-             JOIN ongoing_work_grants g ON g.run = w.id
-             WHERE w.scope = ?1 AND g.policy = ?2 AND w.result IS NOT NULL AND w.reported = 0
-             ORDER BY w.rowid",
-        )?;
-        Ok(statement
-            .query_map(params![scope, policy], |row| {
-                Ok(WorkTaskResult {
-                    run: row.get(0)?,
-                    task: WorkTask {
-                        task: row.get(1)?,
-                        lease: row.get(2)?,
-                    },
-                    completed: row.get(3)?,
-                    text: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub(crate) fn mark_task_work_reported(&self, run: Id) -> Result<()> {
-        self.connection.execute(
-            "UPDATE ongoing_work SET reported = 1 WHERE id = ?1 AND result IS NOT NULL",
-            [run],
-        )?;
-        Ok(())
     }
 
     pub(crate) fn work_status(&self, scope: Id, id: Id) -> Result<Option<String>> {
@@ -820,84 +745,6 @@ pub(super) fn publish(tx: &Connection, id: i64, message: Id) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn task_worker_binding_survives_restart_and_is_reported_only_in_the_task() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("work.db");
-        let local = Device {
-            account: [1; 32],
-            device: [2; 32],
-        };
-        let thread = Thread {
-            scope: [3; 32],
-            channel: [4; 32],
-            peer: local,
-            epoch: 1,
-            origin: None,
-        };
-        let grant = WorkGrant {
-            policy: [5; 32],
-            commit: "a".repeat(40),
-            selection: [6; 32],
-        };
-        let task = WorkTask {
-            task: [7; 32],
-            lease: [8; 32],
-        };
-        let mut store = DeliveryStore::open(&path, &[9; 32], local).unwrap();
-        store.prepare_thread(thread).unwrap();
-        let run = store
-            .queue_task_work(thread.scope, "stable-key", "test", &grant, task)
-            .unwrap();
-        assert_eq!(
-            store
-                .queue_task_work(thread.scope, "stable-key", "test", &grant, task)
-                .unwrap(),
-            run
-        );
-        assert!(matches!(
-            store.queue_work(thread.scope, "stable-key", "test", &grant),
-            Err(Error::Conflict)
-        ));
-        assert!(matches!(
-            store.queue_task_work(thread.scope, "different-key", "test", &grant, task),
-            Err(Error::Conflict)
-        ));
-        assert_eq!(
-            store
-                .claim_work(thread.scope, grant.policy)
-                .unwrap()
-                .unwrap()
-                .task,
-            Some(task)
-        );
-        store
-            .finish_work(run, || Ok("Patch verified".into()))
-            .unwrap();
-        drop(store);
-
-        let mut store = DeliveryStore::open(&path, &[9; 32], local).unwrap();
-        assert!(
-            store
-                .next_ongoing(thread, &[], "[]", false, None, 0)
-                .unwrap()
-                .is_none()
-        );
-        let reports = store.task_work_results(thread.scope, grant.policy).unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].run, run);
-        assert_eq!(reports[0].task, task);
-        assert!(reports[0].completed);
-        assert!(reports[0].text.contains("Patch verified"));
-        store.mark_task_work_reported(run).unwrap();
-        assert!(
-            store
-                .task_work_results(thread.scope, grant.policy)
-                .unwrap()
-                .is_empty()
-        );
-    }
 
     #[test]
     fn only_an_addressed_channel_message_starts_a_turn() {

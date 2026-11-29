@@ -733,3 +733,48 @@ fn chat_styles_markdown_and_identifies_the_sender_without_internal_ids() {
     );
     assert!(rows.iter().all(|row| !row.contains("0606060606")));
 }
+
+#[test]
+fn chat_places_your_message_on_the_right_and_hides_lease_updates() {
+    let mut app = app();
+    app.device = Some(LocalDevice {
+        id: [9; 32],
+        certificate: String::new(),
+        fingerprint: String::new(),
+        enrolled: true,
+    });
+    let mut own = event(1, "from me");
+    own.message.sender = hex::encode([9; 32]);
+    own.message.role = None;
+    let mut lease = event(3, "Task 123 · lease renewed");
+    lease.message.role = Some("task_update");
+    let mut result = event(4, "Task 123 · completed\nTask result");
+    result.message.role = Some("task_update");
+    app.views
+        .entry((CHANNEL, None))
+        .or_default()
+        .append(EventPage {
+            events: vec![own, event(2, "from agent"), lease, result],
+            cursor: 4,
+            gap: false,
+            more: false,
+            reply_activity_until: None,
+        });
+    let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw(frame, &app);
+        })
+        .unwrap();
+    let rows = terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(90)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>();
+    let column = |text| rows.iter().find_map(|row| row.find(text)).unwrap();
+    assert!(column("from me") > column("from agent"));
+    assert!(rows.iter().any(|row| row.contains("Task result")));
+    assert!(rows.iter().all(|row| !row.contains("Task 123")));
+}

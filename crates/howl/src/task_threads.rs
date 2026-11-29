@@ -205,33 +205,6 @@ fn permission(roster: &Channel, device: &Id, write: bool) -> bool {
 }
 
 pub async fn execute(state: &Path, channel: Id, command: Command) -> io::Result<Value> {
-    execute_command(state, channel, command, None).await
-}
-
-pub(crate) async fn report(
-    state: &Path,
-    channel: Id,
-    command: Command,
-    wait: Duration,
-) -> io::Result<Value> {
-    execute_command(state, channel, command, Some(wait)).await
-}
-
-pub(crate) fn report_task(body: &str) -> io::Result<Id> {
-    match Event::decode(body) {
-        Some(Event::Request {
-            command: command @ (Command::Progress { .. } | Command::Complete { .. }),
-        }) => command.mutation(),
-        _ => Err(invalid("expected a task worker progress or result report")),
-    }
-}
-
-async fn execute_command(
-    state: &Path,
-    channel: Id,
-    command: Command,
-    report_wait: Option<Duration>,
-) -> io::Result<Value> {
     let identity = LocalIdentity::load_or_create(state)?;
     let local = identity.certificate();
     let roster = Channel::load(state, &identity, &channel)?;
@@ -284,14 +257,10 @@ async fn execute_command(
                 .task_root(channel, epoch, task)
                 .map_err(io::Error::other)?;
             drop(store);
-            let body = Event::Request { command }.encode()?;
-            let receipt = if report_wait.is_some() {
-                node::send_task_report(state, channel, &body).await?
-            } else {
-                node::send_channel(state, channel, &body).await?
-            };
+            let receipt =
+                node::send_channel(state, channel, &Event::Request { command }.encode()?).await?;
             let request = id(receipt_id(&receipt)?)?;
-            let deadline = Instant::now() + report_wait.unwrap_or(Duration::from_secs(4));
+            let deadline = Instant::now() + Duration::from_secs(4);
             loop {
                 let roster = Channel::load(state, &identity, &channel)?;
                 if roster.epoch() != epoch || !permission(&roster, local.device_id(), true) {
