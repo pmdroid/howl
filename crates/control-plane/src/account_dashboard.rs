@@ -39,7 +39,11 @@ pub(crate) fn routes() -> Router<Arc<ControlPlane>> {
             get(|| async {
                 asset(
                     "text/css; charset=utf-8",
-                    include_str!("../web/devices.css"),
+                    concat!(
+                        include_str!("../../howl/web/src/terminal.css"),
+                        "\n",
+                        include_str!("../web/devices.css")
+                    ),
                 )
             }),
         )

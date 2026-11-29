@@ -40,7 +40,9 @@ function hideDevice() {
 
 function renderMesh(view) {
   const status = view.online === true ? "Online" : view.online === false ? "Offline" : "Unknown";
-  element("mesh-status").textContent = status;
+  const mesh = element("mesh-status");
+  mesh.textContent = status;
+  mesh.dataset.state = status.toLowerCase();
   timestamp(element("last-seen"), view.last_seen_at);
   element("home-relay-row").hidden = !view.home_relay;
   element("home-relay").textContent = view.home_relay ?? "";
@@ -86,7 +88,9 @@ function render(view) {
   element("logout").hidden = false;
   element("rename").hidden = false;
   element("details").hidden = false;
-  element("state").textContent = {pending: "Pending", approved: "Approved", denied: "Denied"}[view.state];
+  const membership = element("state");
+  membership.textContent = {pending: "Pending", approved: "Approved", denied: "Denied"}[view.state];
+  membership.dataset.state = view.state;
   fillIdentity(element("details"), view);
   element("network-name-row").hidden = !view.network_name;
   element("network-name").textContent = view.network_name ?? "";
