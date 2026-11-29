@@ -117,7 +117,7 @@ async fn fixed_web_port_reopens_with_a_fresh_session() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_howl"));
         command
             .args(["web", "--open"])
-            .arg(directory.path())
+            .arg(directory.path().join("state"))
             .arg(port.to_string())
             .env("HOWL_NO_BROWSER", "1");
         let (process, lines) = start_command(command, "Open ");
