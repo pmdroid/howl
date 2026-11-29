@@ -20,7 +20,7 @@ const BODY_LEN: usize = HEADER_LEN + ADDRESS_LEN;
 pub const HINT_LEN: usize = BODY_LEN + 64;
 pub(crate) const MAX_ROUTES: usize = 8;
 const MAX_RELAY_LEN: usize = 255;
-pub(crate) const MAX_ROUTE_SET_LEN: usize =
+pub const MAX_ROUTE_SET_LEN: usize =
     HEADER_LEN + 1 + MAX_ROUTES * ADDRESS_LEN + 2 + MAX_RELAY_LEN + 64;
 
 pub struct RouteHint([u8; HINT_LEN]);
@@ -71,9 +71,9 @@ impl RouteHint {
 }
 
 #[derive(Eq, PartialEq, Debug)]
-pub(crate) struct Routes {
-    pub(crate) addresses: Vec<SocketAddr>,
-    pub(crate) relay: Option<RelayUrl>,
+pub struct Routes {
+    pub addresses: Vec<SocketAddr>,
+    pub relay: Option<RelayUrl>,
 }
 
 pub(crate) fn sign_routes(
@@ -101,17 +101,21 @@ pub(crate) fn sign_routes(
     Ok(body)
 }
 
-pub(crate) fn read_routes(
-    bytes: &[u8],
-    peer: &PeerCertificate,
-    now: u64,
-) -> io::Result<Option<Routes>> {
+pub fn read_routes(bytes: &[u8], peer: &PeerCertificate, now: u64) -> io::Result<Option<Routes>> {
     if !(HEADER_LEN + 1 + 2 + 64..=MAX_ROUTE_SET_LEN).contains(&bytes.len()) {
         return Err(invalid("invalid signed route set length"));
     }
     let fresh = verify(bytes, 2, SET_DOMAIN, peer, now)?;
     let routes = decode_routes(&bytes[..bytes.len() - 64])?;
     Ok(fresh.then_some(routes))
+}
+
+pub fn route_set_times(bytes: &[u8]) -> Option<(u64, u64)> {
+    let (issued, expires) = bytes.get(65..81)?.split_at(8);
+    Some((
+        u64::from_be_bytes(issued.try_into().ok()?),
+        u64::from_be_bytes(expires.try_into().ok()?),
+    ))
 }
 
 fn decode_routes(body: &[u8]) -> io::Result<Routes> {

@@ -56,5 +56,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --all-targets --all-features --locked
+      - name: Verify the Rust control plane on Postgres
+        if: runner.os == 'Linux'
+        run: bash deploy/control-plane/test-postgres.sh
       - name: Documentation tests
         run: cargo test --workspace --doc --all-features --locked
