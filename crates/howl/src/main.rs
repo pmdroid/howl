@@ -280,7 +280,17 @@ async fn main() -> ExitCode {
                 Err(error) => Err(error),
             }
         }
-        [command, state, port @ ..] if command == "web" && port.len() <= 1 => {
+        [command, args @ ..] if command == "web" => {
+            let (open, args) = match args {
+                [flag, rest @ ..] if flag == "--open" => (true, rest),
+                args => (false, args),
+            };
+            let [state, port @ ..] = args else {
+                return invalid_arguments();
+            };
+            if port.len() > 1 {
+                return invalid_arguments();
+            }
             let port = match port.first() {
                 Some(value) => match value.to_str().and_then(|text| text.parse::<u16>().ok()) {
                     Some(port) => port,
@@ -288,7 +298,7 @@ async fn main() -> ExitCode {
                 },
                 None => 0,
             };
-            web::run(Path::new(state), port).await
+            web::run(Path::new(state), port, open).await
         }
         [command, state, channel] if command == "read" => {
             parse_id(channel).and_then(|channel| node::read(Path::new(state), channel))

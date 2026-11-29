@@ -62,22 +62,19 @@ struct Browser {
 impl Browser {
     fn start(state: &Path) -> (Howl, Self) {
         let (process, lines) = start(state, &["web"], "Open ");
-        let (url, token) = lines[0]
-            .strip_prefix("Open ")
-            .unwrap()
-            .split_once('#')
-            .unwrap();
+        (process, Self::from_line(&lines[0]))
+    }
+
+    fn from_line(line: &str) -> Self {
+        let (url, token) = line.strip_prefix("Open ").unwrap().split_once('#').unwrap();
         let origin = url.trim_end_matches('/');
         assert!(origin.starts_with("http://127.0.0.1:"));
         assert_eq!(token.len(), 64);
-        (
-            process,
-            Self {
-                client: Client::builder().no_proxy().timeout(WAIT).build().unwrap(),
-                origin: origin.to_owned(),
-                token: token.to_owned(),
-            },
-        )
+        Self {
+            client: Client::builder().no_proxy().timeout(WAIT).build().unwrap(),
+            origin: origin.to_owned(),
+            token: token.to_owned(),
+        }
     }
 
     fn request(&self, body: Value) -> reqwest::RequestBuilder {
@@ -108,6 +105,43 @@ impl Browser {
             .await
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn fixed_web_port_reopens_with_a_fresh_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let start = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_howl"));
+        command
+            .args(["web", "--open"])
+            .arg(directory.path())
+            .arg(port.to_string())
+            .env("HOWL_NO_BROWSER", "1");
+        let (process, lines) = start_command(command, "Open ");
+        (process, Browser::from_line(&lines[0]))
+    };
+    let (process, original) = start();
+    let overview = original.api(json!({"action":"chat_overview"})).await;
+    drop(process);
+
+    let (_process, reopened) = start();
+    assert_eq!(reopened.origin, format!("http://127.0.0.1:{port}"));
+    assert_eq!(reopened.origin, original.origin);
+    let expired = original
+        .request(json!({"action":"chat_overview"}))
+        .header(header::ORIGIN, &original.origin)
+        .bearer_auth(&original.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reopened.api(json!({"action":"chat_overview"})).await,
+        overview
+    );
 }
 
 #[tokio::test]

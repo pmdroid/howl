@@ -29,7 +29,7 @@ struct Web {
     secret: Zeroizing<[u8; 32]>,
 }
 
-pub async fn run(directory: &Path, port: u16) -> io::Result<()> {
+pub async fn run(directory: &Path, port: u16, open: bool) -> io::Result<()> {
     LocalIdentity::load_or_create(directory)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let external = std::env::var_os("HOWL_WEB_APPROVAL_ORIGIN");
@@ -45,7 +45,12 @@ pub async fn run(directory: &Path, port: u16) -> io::Result<()> {
     let mut secret = Zeroizing::new([0; 32]);
     getrandom::fill(secret.as_mut()).map_err(io::Error::other)?;
     let fragment = Zeroizing::new(hex::encode(secret.as_ref()));
-    writeln!(io::stdout(), "Open {origin}{path}#{}", fragment.as_str())?;
+    let link = Zeroizing::new(format!("{origin}{path}#{}", fragment.as_str()));
+    writeln!(io::stdout(), "Open {}", link.as_str())?;
+    io::stdout().flush()?;
+    if open {
+        crate::browser::open(&link);
+    }
     let web = Arc::new(Web {
         directory: directory.to_owned(),
         authority,
