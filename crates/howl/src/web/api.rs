@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 use super::Web;
 use crate::{
     channel::{Channel, MAX_MANIFEST_LEN},
-    identity::{LocalIdentity, PeerCertificate, PeerTrust},
+    delivery::ChannelName,
+    enrollment::ChannelPermission,
+    identity::{LocalIdentity, PeerCertificate, PeerTrust, StateDirectory},
     interaction::{LocalInteraction, Wake},
     network_client, node,
     observer::Snapshot,
@@ -33,6 +35,14 @@ pub(super) enum Command {
         channel: String,
         peer: Option<String>,
         after: u64,
+    },
+    ChatRead {
+        channel: String,
+        through: u64,
+    },
+    ChatRename {
+        channel: String,
+        name: String,
     },
     ChatSend {
         channel: String,
@@ -188,6 +198,14 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
                 )
                 .await?
         }
+        Command::ChatRename { channel, name } => {
+            let channel = id(&channel)?;
+            interaction.require_enrolled()?;
+            interaction.authorize(channel, ChannelPermission::Send)?;
+            let name = ChannelName::validate(&name)?;
+            node::rename_channel(state, channel, name).await?;
+            return Ok(json!({"name": name}));
+        }
         Command::OpenTasks => {
             let mut channels = Vec::new();
             for channel in interaction.channels()? {
@@ -291,7 +309,20 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
     let interaction = LocalInteraction::new(state);
     match input {
         Command::Overview => overview(state, &identity),
-        Command::ChatOverview => chat_overview(state, &interaction),
+        Command::ChatOverview => chat_overview(state, &identity, &interaction),
+        Command::ChatRead { channel, through } => {
+            let channel = id(&channel)?;
+            interaction.require_enrolled()?;
+            interaction.authorize(channel, ChannelPermission::Receive)?;
+            node::open_delivery(
+                state,
+                &StateDirectory::open(state)?,
+                &identity.certificate(),
+            )?
+            .read_channel(channel, through)
+            .map_err(io::Error::other)?;
+            Ok(json!({}))
+        }
         Command::ChatEvents {
             channel,
             peer,
@@ -404,6 +435,7 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         | Command::Grant { .. }
         | Command::ChatSend { .. }
         | Command::ChatReply { .. }
+        | Command::ChatRename { .. }
         | Command::OpenTasks
         | Command::TaskThread { .. }
         | Command::CreateTask { .. }
@@ -413,17 +445,39 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
     }
 }
 
-fn chat_overview(state: &Path, interaction: &LocalInteraction<'_>) -> io::Result<Value> {
+fn chat_overview(
+    state: &Path,
+    identity: &LocalIdentity,
+    interaction: &LocalInteraction<'_>,
+) -> io::Result<Value> {
     let device = interaction.device()?;
+    let encoded = hex::encode(device.id);
+    if !device.enrolled {
+        return Ok(json!({"device": encoded, "enrolled": false, "channels": []}));
+    }
     let names = peer_names::load(state);
-    let channels = if device.enrolled {
-        interaction.channels()?
-    } else {
-        Vec::new()
-    };
-    let channels: Vec<_> = channels
+    let directory = StateDirectory::open(state)?;
+    let home_channel = directory.read_bounded("hosted-network", 32).ok();
+    let delivery = node::open_delivery(state, &directory, &identity.certificate())?;
+    let channels = interaction
+        .channels()?
         .into_iter()
         .map(|channel| {
+            let id = hex::encode(channel.id);
+            let name = delivery
+                .channel_name(channel.id)
+                .map_err(io::Error::other)?
+                .map(|change| change.name)
+                .unwrap_or_else(|| {
+                    if home_channel.as_deref() == Some(channel.id.as_slice()) {
+                        "general".to_owned()
+                    } else {
+                        format!("channel-{}", &id[..8])
+                    }
+                });
+            let unread = delivery
+                .channel_unread(channel.id)
+                .map_err(io::Error::other)?;
             let peers: Vec<_> = channel
                 .peers
                 .into_iter()
@@ -432,10 +486,10 @@ fn chat_overview(state: &Path, interaction: &LocalInteraction<'_>) -> io::Result
                     json!({"id": id, "name": names.get(&id)})
                 })
                 .collect();
-            json!({"id": hex::encode(channel.id), "peers": peers})
+            Ok(json!({"id": id, "name": name, "peers": peers, "unread": unread}))
         })
-        .collect();
-    Ok(json!({"device": hex::encode(device.id), "enrolled": device.enrolled, "channels": channels}))
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(json!({"device": encoded, "enrolled": true, "channels": channels}))
 }
 
 fn overview(state: &Path, identity: &LocalIdentity) -> io::Result<Value> {

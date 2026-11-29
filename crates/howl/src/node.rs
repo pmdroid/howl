@@ -20,9 +20,9 @@ use tokio::{
 use crate::{
     channel::Channel,
     delivery::{
-        ACK_LENGTH, ACK_TAG, Acknowledgment, AdmissionTime, ApprovedAgentReply, DeliveryStore,
-        Device, Frame, IntegrationDelivery, IntegrationDispatch, IntegrationRun, NewIntegrationRun,
-        Payload, Receipt, Stream, run_fingerprint, valid_integration_owner,
+        ACK_LENGTH, ACK_TAG, Acknowledgment, AdmissionTime, ApprovedAgentReply, ChannelName,
+        DeliveryStore, Device, Frame, IntegrationDelivery, IntegrationDispatch, IntegrationRun,
+        NewIntegrationRun, Payload, Receipt, Stream, run_fingerprint, valid_integration_owner,
     },
     discovery::{self, HINT_LEN, RouteHint},
     enrollment::{ChannelPermission, profile::Profile},
@@ -108,6 +108,8 @@ async fn run_node(
     }
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut name_tick = interval(Duration::from_secs(5));
+    name_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut controls = JoinSet::new();
     let mut replies = JoinSet::new();
     let mut deliveries = JoinSet::new();
@@ -147,6 +149,11 @@ async fn run_node(
                     }
                     Ok(None) => {}
                     Err(error) => eprintln!("Rejected mesh frame. {error}"),
+                }
+            }
+            _ = name_tick.tick() => {
+                if let Err(error) = sync_channel_names(state, &identity, &mut delivery) {
+                    eprintln!("Channel name sync will retry. {error}");
                 }
             }
             _ = tick.tick(), if deliveries.len() < DELIVERY_WORKERS => {
@@ -259,6 +266,11 @@ pub(crate) async fn send_channel(state: &Path, channel: Id, text: &str) -> io::R
         return Err(invalid("invalid chat length"));
     }
     request_message(state, channel, [0; 32], "-", b'C', text.as_bytes()).await
+}
+
+pub(crate) async fn rename_channel(state: &Path, channel: Id, name: &str) -> io::Result<()> {
+    request_message(state, channel, [0; 32], "-", b'N', name.as_bytes()).await?;
+    Ok(())
 }
 
 pub(crate) async fn request_peer_cancel(
@@ -507,7 +519,7 @@ fn queue(
     if matches!(*command, b'I' | b'P' | b'T') && route.is_some() {
         return Err(invalid("integration operations require a signed route"));
     }
-    let post = matches!(*command, b'C' | b'P');
+    let post = matches!(*command, b'C' | b'P' | b'N');
     if post && (*peer != [0; 32] || route.is_some()) {
         return Err(invalid(
             "channel posts use the current signed recipients and routes",
@@ -528,6 +540,13 @@ fn queue(
         integration: None,
     };
     match command {
+        b'N' => {
+            let name = std::str::from_utf8(body).map_err(io::Error::other)?;
+            let roster = Channel::load(state, identity, channel)?;
+            let previous = delivery.channel_name(*channel).map_err(io::Error::other)?;
+            let name = ChannelName::next(name, previous, unix_time()?)?;
+            publish_channel_name(state, identity, delivery, &roster, &name)
+        }
         b'S' | b'I' | b'C' | b'P' => {
             let (integration, body) = if matches!(*command, b'I' | b'P') {
                 let ([length], body) = body
@@ -672,6 +691,70 @@ struct Destination {
     peer: Option<Id>,
     route: Option<SocketAddr>,
     integration: Option<IntegrationSource>,
+}
+
+fn publish_channel_name(
+    state: &Path,
+    identity: &LocalIdentity,
+    delivery: &mut DeliveryStore,
+    channel: &Channel,
+    name: &ChannelName,
+) -> io::Result<String> {
+    let local = identity.certificate();
+    if !channel.allows(local.device_id(), ChannelPermission::Send) {
+        return Err(forbidden("local device cannot rename this channel"));
+    }
+    if !channel.members().iter().any(|member| {
+        member.device_id() != local.device_id()
+            && channel.allows(member.device_id(), ChannelPermission::Receive)
+    }) {
+        delivery
+            .record_channel_name(*channel.id(), channel.epoch(), name)
+            .map_err(io::Error::other)?;
+        return Ok("saved".to_owned());
+    }
+    queue_frame(
+        state,
+        identity,
+        delivery,
+        Destination {
+            channel: *channel.id(),
+            peer: None,
+            route: None,
+            integration: None,
+        },
+        Body::Chat(&name.encode()),
+        0,
+        None,
+    )
+}
+
+fn sync_channel_names(
+    state: &Path,
+    identity: &LocalIdentity,
+    delivery: &mut DeliveryStore,
+) -> io::Result<()> {
+    let local = identity.certificate();
+    for (id, epoch, name) in delivery.named_channels().map_err(io::Error::other)? {
+        let channel = match Channel::load(state, identity, &id) {
+            Ok(channel) => channel,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::InvalidData
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if channel.epoch() > epoch && channel.allows(local.device_id(), ChannelPermission::Send) {
+            publish_channel_name(state, identity, delivery, &channel, &name)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn queue_task_event(

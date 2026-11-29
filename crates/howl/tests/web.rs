@@ -335,7 +335,7 @@ async fn enrolled_chat_separates_direct_messages_and_uses_shared_tasks() {
     for state in [&alice_state, &bob_state] {
         hosted::apply(state, channel, &network).unwrap();
     }
-    let (_alice_node, _) = start(&alice_state, &["mesh", "run"], "Ready ");
+    let (_alice_node, alice_lines) = start(&alice_state, &["mesh", "run"], "Ready ");
     let (_bob_node, lines) = start(&bob_state, &["mesh", "run"], "Ready ");
     let route = lines
         .iter()
@@ -343,6 +343,12 @@ async fn enrolled_chat_separates_direct_messages_and_uses_shared_tasks() {
         .unwrap();
     let bob_hint = node::export_hint(&bob_state, route.parse().unwrap()).unwrap();
     node::import_hint(&alice_state, &bob_hint).unwrap();
+    let alice_route = alice_lines
+        .iter()
+        .find_map(|line| line.strip_prefix("Listening "))
+        .unwrap();
+    let alice_hint = node::export_hint(&alice_state, alice_route.parse().unwrap()).unwrap();
+    node::import_hint(&bob_state, &alice_hint).unwrap();
     let bob = hex::encode(
         LocalIdentity::load_or_create(&bob_state)
             .unwrap()
@@ -353,7 +359,33 @@ async fn enrolled_chat_separates_direct_messages_and_uses_shared_tasks() {
     let channel_id = hex::encode(channel);
     let overview = browser.api(json!({"action": "chat_overview"})).await;
     assert_eq!(overview["channels"][0]["id"], channel_id);
+    assert_eq!(overview["channels"][0]["name"], "general");
     assert_eq!(overview["channels"][0]["peers"][0]["id"], bob);
+    let renamed = browser
+        .api(json!({"action":"chat_rename", "channel":channel_id, "name":" #release-notes "}))
+        .await;
+    assert_eq!(renamed["name"], "release-notes");
+    let invalid_name = browser
+        .request(json!({"action":"chat_rename", "channel":channel_id, "name":"empty space"}))
+        .header(header::ORIGIN, &browser.origin)
+        .bearer_auth(&browser.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_name.status(), StatusCode::BAD_REQUEST);
+    let (_bob_web, bob_browser) = Browser::start(&bob_state);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let overview = bob_browser.api(json!({"action":"chat_overview"})).await;
+            if overview["channels"][0]["name"] == "release-notes" {
+                assert_eq!(overview["channels"][0]["unread"], Value::Null);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     let direct = browser.api(json!({"action":"chat_send", "channel":channel_id, "peer":bob, "text":"Private question"})).await;
     let public = browser
         .api(json!({"action":"chat_send", "channel":channel_id, "text":"Channel question"}))
@@ -420,6 +452,104 @@ async fn enrolled_chat_separates_direct_messages_and_uses_shared_tasks() {
         .await;
     assert_eq!(web, cli);
     assert_eq!(web["thread"]["text"], "Verify a task");
+
+    let alice = overview["device"].as_str().unwrap();
+    let dm = bob_browser
+        .api(json!({"action":"chat_send", "channel":channel_id, "peer":alice, "text":"Private reply from Bob"}))
+        .await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let page = browser
+                .api(json!({"action":"chat_events", "channel": channel_id, "peer": bob, "after": direct_replies["cursor"]}))
+                .await;
+            if page["events"].as_array().unwrap().iter().any(|event| event["message"] == dm["message"]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        browser.api(json!({"action":"chat_overview"})).await["channels"][0]["unread"],
+        Value::Null
+    );
+    let mut previous = 0;
+    for text in ["Unread channel message", "New message after reading"] {
+        bob_browser
+            .api(json!({"action":"chat_send", "channel": channel_id, "text": text}))
+            .await;
+        let unread = tokio::time::timeout(WAIT, async {
+            loop {
+                let overview = browser.api(json!({"action":"chat_overview"})).await;
+                if let Some(unread) = overview["channels"][0]["unread"].as_u64() {
+                    break unread;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(unread > previous);
+        let page = browser
+            .api(json!({"action":"chat_events", "channel": channel_id, "after": previous}))
+            .await;
+        assert!(
+            page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["cursor"] == unread && event["text"] == text)
+        );
+        browser
+            .api(json!({"action":"chat_read", "channel": channel_id, "through": previous}))
+            .await;
+        assert_eq!(
+            browser.api(json!({"action":"chat_overview"})).await["channels"][0]["unread"],
+            unread
+        );
+        browser
+            .api(json!({"action":"chat_read", "channel": channel_id, "through": u64::MAX}))
+            .await;
+        assert_eq!(
+            browser.api(json!({"action":"chat_overview"})).await["channels"][0]["unread"],
+            Value::Null
+        );
+        previous = unread;
+    }
+    let (_new_web, reopened) = Browser::start(&alice_state);
+    let channels = reopened.api(json!({"action":"chat_overview"})).await;
+    assert_eq!(channels["channels"][0]["name"], "release-notes");
+    assert_eq!(channels["channels"][0]["unread"], Value::Null);
+
+    let new_state = directory.path().join("new-member");
+    let candidate =
+        hosted::candidate(&new_state, &network.authority, &network.designation).unwrap();
+    let network = network.admit(channel, &signer, &candidate).unwrap();
+    for state in [&alice_state, &bob_state, &new_state] {
+        hosted::apply(state, channel, &network).unwrap();
+    }
+    let (_new_node, lines) = start(&new_state, &["mesh", "run"], "Ready ");
+    let route = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("Listening "))
+        .unwrap();
+    let new_hint = node::export_hint(&new_state, route.parse().unwrap()).unwrap();
+    node::import_hint(&alice_state, &new_hint).unwrap();
+    node::import_hint(&bob_state, &new_hint).unwrap();
+    let (_member_web, member) = Browser::start(&new_state);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let overview = member.api(json!({"action":"chat_overview"})).await;
+            if overview["channels"][0]["name"] == "release-notes" {
+                assert_eq!(overview["channels"][0]["unread"], Value::Null);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
