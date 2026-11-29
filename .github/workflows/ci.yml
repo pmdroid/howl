@@ -36,6 +36,10 @@ jobs:
           node-version: '24'
       - name: Test ChatGPT authorization and repository tool transport
         run: node --test tools/chatgpt-auth/chatgpt-auth.test.mjs crates/howl/tests/fixtures/host-agent/repository-http.test.cjs
+      - name: Verify the embedded Howl web build
+        if: runner.os == 'Linux'
+        working-directory: crates/howl/web
+        run: npm ci && npm run build && git diff --exit-code -- dist/app.js dist/app.css
       - name: Verify the Cloudflare control plane
         if: runner.os == 'Linux'
         working-directory: deploy/cloudflare-prototype

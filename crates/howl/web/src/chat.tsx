@@ -1,0 +1,290 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+
+import { Button } from "./components/ui/button";
+import { Badge } from "./components/ui/badge";
+import { Textarea } from "./components/ui/textarea";
+
+type Api = <T>(action: string, fields?: Record<string, unknown>) => Promise<T>;
+type Peer = { id: string; name: string | null };
+type Channel = { id: string; peers: Peer[] };
+type Overview = { device: string; enrolled: boolean; channels: Channel[] };
+type Message = { channel: string; cursor: number; message: string; sender: string; text: string; time: number; role: string | null; in_reply_to?: string; integration?: string };
+type Page = { events: Omit<Message, "channel">[]; cursor: number; reply_activity_until: number | null; gap: boolean; more: boolean };
+type TaskState = { status: "ready" } | { status: "claimed"; holder: string; expires_at: number } | { status: "completed"; holder: string };
+type Task = { task: string; owner: string; text: string; state: TaskState; ready: boolean };
+type Update = { action: string; actor: string; request: string; text: string | null };
+type TaskThread = Task & { updates: Update[] };
+type TaskGroup = { channel: string; tasks: Task[] };
+type Pane = { kind: "message"; root: Message; peer?: string } | { kind: "task"; id: string; channel: string };
+
+const short = (id: string) => id.slice(0, 8);
+const time = (seconds: number) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const problem = (reason: unknown) => reason instanceof Error ? reason.message : "Howl could not complete the request.";
+
+function usePoll<T>(load: () => Promise<T>, key: string, delay: number) {
+  const [snapshot, setSnapshot] = useState<{ key: string; data?: T; error?: string }>();
+  const read = useRef(load);
+  read.current = load;
+  useEffect(() => {
+    if (!key) return;
+    let active = true;
+    let timer: number;
+    const update = async () => {
+      try {
+        const data = await read.current();
+        if (active) setSnapshot({ key, data });
+      } catch (reason) {
+        if (active) setSnapshot(previous => ({ key, data: previous?.key === key ? previous.data : undefined, error: problem(reason) }));
+      }
+      if (active) timer = window.setTimeout(update, delay);
+    };
+    void update();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [key, delay]);
+  return snapshot?.key === key ? snapshot : undefined;
+}
+
+function useTimeline(api: Api, channelKeys: string, peer?: string) {
+  const scope = `${channelKeys}/${peer ?? ""}`;
+  const [snapshot, setSnapshot] = useState<{ scope: string; messages: Message[]; working: boolean; gap: boolean; error?: string }>();
+  useEffect(() => {
+    if (!channelKeys) return;
+    let active = true;
+    let timer: number;
+    const cursors = new Map<string, number>();
+    const channels = channelKeys.split(",");
+    const update = async () => {
+      let delay = 1000;
+      try {
+        const results = await Promise.all(channels.map(async channel => ({
+          channel, page: await api<Page>("chat_events", { channel, peer, after: cursors.get(channel) ?? 0 }),
+        })));
+        if (!active) return;
+        for (const result of results) cursors.set(result.channel, result.page.cursor);
+        const events = results.flatMap(({ channel, page }) => page.events.map(message => ({ ...message, channel })));
+        setSnapshot(previous => {
+          const current = previous?.scope === scope ? previous : undefined;
+          const messages = current?.messages ?? [];
+          const cursors = new Set(messages.map(message => message.cursor));
+          const unseen = events.filter(message => !cursors.has(message.cursor));
+          return {
+            scope, messages: unseen.length ? [...messages, ...unseen].sort((a, b) => a.cursor - b.cursor).slice(-240) : messages,
+            working: results.some(({ page }) => (page.reply_activity_until ?? 0) * 1000 > Date.now()),
+            gap: Boolean(current?.gap || results.some(({ page }) => page.gap)),
+          };
+        });
+        if (results.some(({ page }) => page.more)) delay = 25;
+      } catch (reason) {
+        if (active) setSnapshot(previous => ({ scope, messages: [], working: false, gap: false,
+          ...(previous?.scope === scope ? previous : {}), error: problem(reason) }));
+        delay = 2500;
+      }
+      if (active) timer = window.setTimeout(update, delay);
+    };
+    void update();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [api, channelKeys, peer, scope]);
+  return snapshot?.scope === scope ? snapshot : undefined;
+}
+
+function Text({ text }: { text: string }) {
+  return <div className="chat-text">{text.split(/(```[^\n]*\n[\s\S]*?```)/g).map((block, index) =>
+    block.startsWith("```") && block.endsWith("```")
+      ? <pre key={index}><code>{block.slice(block.indexOf("\n") + 1, -3).trimEnd()}</code></pre>
+      : <span key={index}>{block.split(/(`[^`\n]+`|https?:\/\/[^\s<>"`]+[^\s<>"`.,;:!?)\]])/g).map((part, offset) =>
+        part.startsWith("`") && part.endsWith("`") && part.length > 1 ? <code key={offset}>{part.slice(1, -1)}</code>
+          : /^https?:\/\//.test(part) ? <a key={offset} href={part} target="_blank" rel="noreferrer">{part}</a> : part)}</span>)}</div>;
+}
+
+function Composer({ destination, canCreate, reply, send }: { destination: string; canCreate: boolean; reply?: boolean; send: (text: string, task: boolean) => Promise<void> }) {
+  const [value, setValue] = useState("");
+  const [task, setTask] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !value.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      await send(value.trim(), task);
+      setValue("");
+      setTask(false);
+    } catch (reason) {
+      setError(problem(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <form className="chat-compose" onSubmit={submit}>
+    {error && <p className="chat-error" role="alert">{error}</p>}
+    <Textarea aria-label={task ? "Task description" : reply ? "Thread reply" : "Message"} placeholder={task ? "Describe the task" : reply ? "Reply to thread" : `Message ${destination}`}
+      rows={3} value={value} disabled={busy} onChange={event => setValue(event.target.value)} onKeyDown={event => {
+        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.currentTarget.form?.requestSubmit();
+        }
+      }} />
+    <div className="chat-compose-actions">
+      {canCreate && <Button type="button" variant="outline" aria-pressed={task} disabled={busy} onClick={() => setTask(!task)}>{task ? "Write a message" : "New task"}</Button>}
+      <Button type="submit" disabled={busy || !value.trim()}>{busy ? "Sending…" : task ? "Create task" : reply ? "Reply" : "Send"}</Button>
+    </div>
+  </form>;
+}
+
+function TaskStatus({ task }: { task: Task }) {
+  const state = task.state.status === "completed" ? "Done" : task.ready ? "Ready" : "Claimed";
+  return <Badge variant="outline" className="chat-state" data-state={state}>{state}</Badge>;
+}
+
+export function Chat({ api }: { api: Api }) {
+  const overview = usePoll(() => api<Overview>("chat_overview"), "overview", 4000);
+  const [channelId, setChannel] = useState("");
+  const [peerId, setPeer] = useState<string>();
+  const [showTasks, setShowTasks] = useState(false);
+  const [activity, setActivity] = useState(true);
+  const [pane, setPane] = useState<Pane>();
+  const [nav, setNav] = useState(false);
+  const end = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const channels = overview?.data?.channels ?? [];
+  const channel = channels.find(item => item.id === channelId) ?? channels[0];
+  const peer = channel?.peers.find(item => item.id === peerId);
+  const timeline = useTimeline(api, showTasks ? "" : activity ? channels.map(item => item.id).join(",") : channel?.id ?? "", activity ? undefined : peer?.id);
+  const messages = timeline?.messages ?? [];
+  const tasks = usePoll(() => api<{ channels: TaskGroup[] }>("open_tasks"), showTasks ? "tasks" : "", 2500);
+  const thread = usePoll(() => api<{ thread: TaskThread }>("task_thread", {
+    channel: pane?.kind === "task" ? pane.channel : "", task: pane?.kind === "task" ? pane.id : "",
+  }), pane?.kind === "task" ? `${pane.channel}/${pane.id}` : "", 1500);
+  const names = new Map(channels.flatMap(item => item.peers.map(person => [person.id, person.name] as const)));
+  const device = overview?.data?.device;
+  const name = (id: string) => id === device ? "You" : names.get(id) ?? `Device ${short(id)}`;
+  const author = (message: Message) => message.integration ? "Integration" : message.role === "task_update" ? "Task update" : name(message.sender);
+  const openCount = tasks?.data?.channels.reduce((count, group) => count + group.tasks.length, 0);
+  const taskTitle = (id: string) => `#${short(id)}`;
+  const destination = peer ? name(peer.id) : channel ? taskTitle(channel.id) : "Channels";
+
+  useEffect(() => {
+    if (stick.current) end.current?.scrollIntoView({ block: "end" });
+  }, [timeline?.messages, showTasks, pane?.kind]);
+
+  function select(id: string, person?: string) {
+    setChannel(id);
+    setPeer(person);
+    setShowTasks(false);
+    setActivity(false);
+    setPane(undefined);
+    setNav(false);
+    stick.current = true;
+  }
+
+  function open(message: Message) {
+    if (message.role === "task" || message.role === "task_update") {
+      setPane({ kind: "task", id: message.in_reply_to ?? message.message, channel: message.channel });
+    } else {
+      const visited = new Set<string>();
+      let root = message;
+      while (root.in_reply_to && !visited.has(root.message)) {
+        visited.add(root.message);
+        const parent = messages.find(item => item.channel === root.channel && item.message === root.in_reply_to);
+        if (!parent || visited.has(parent.message)) break;
+        root = parent;
+      }
+      setPane({ kind: "message", root, peer: activity ? undefined : peer?.id });
+    }
+  }
+
+  const task = thread?.data?.thread;
+  const branch = new Set(pane?.kind === "message" ? [pane.root.message] : []);
+  const replies = messages.filter(message => {
+    if (pane?.kind !== "message" || message.channel !== pane.root.channel) return false;
+    if (!branch.has(message.message) && !(message.in_reply_to && branch.has(message.in_reply_to))) return false;
+    branch.add(message.message);
+    return true;
+  });
+  if (pane?.kind === "message" && !replies.some(item => item.message === pane.root.message)) replies.unshift(pane.root);
+  const heading = showTasks ? "Open tasks" : activity ? "Activity" : destination;
+
+  return <main className="chat-shell" data-pane={Boolean(pane)} data-nav={nav} data-activity={activity && !showTasks}>
+    <header className="chat-top">
+      <div className="chat-brand"><Button type="button" variant="outline" className="chat-nav-toggle" aria-expanded={nav} onClick={() => setNav(!nav)}>Menu</Button><a href="/">Howl</a></div>
+      <a href="/?tools=1" className="chat-tools">Device tools</a>
+    </header>
+    <aside className="chat-sidebar" aria-label="Conversations">
+      <Button type="button" variant="ghost" className="chat-nav-item justify-start" aria-current={activity && !showTasks ? "page" : undefined}
+        onClick={() => { setActivity(true); setShowTasks(false); setPeer(undefined); setPane(undefined); setNav(false); stick.current = true; }}>Activity</Button>
+      <Button type="button" variant="ghost" className="chat-nav-item chat-tasks-nav justify-between" aria-current={showTasks ? "page" : undefined} onClick={() => { setShowTasks(true); setPane(undefined); setNav(false); }}>Open tasks {showTasks && openCount !== undefined && <code>{openCount}</code>}</Button>
+      <h2>Channels</h2>
+      <nav aria-label="Channels">{channels.map(item => <Button type="button" variant="ghost" className="chat-nav-item justify-between" key={item.id}
+        aria-current={!activity && !showTasks && !peer && item.id === channel?.id ? "page" : undefined} onClick={() => select(item.id)} title={item.id}>
+        <code>{taskTitle(item.id)}</code><span>{item.peers.length + 1}</span>
+      </Button>)}</nav>
+      {Boolean(channel?.peers.length) && <><h2>Direct messages</h2><nav aria-label="Direct messages">
+        {channel?.peers.map(person => <Button type="button" variant="ghost" className="chat-nav-item justify-start" key={person.id} aria-current={!activity && !showTasks && peer?.id === person.id ? "page" : undefined}
+          onClick={() => select(channel.id, person.id)}>{name(person.id)}</Button>)}
+      </nav></>}
+    </aside>
+    <section className="chat-main" aria-label={heading}>
+      <header className="chat-heading"><h1>{heading}</h1>
+        {!activity && !showTasks && peer && timeline?.working && <span role="status" className="chat-working">Working</span>}
+      </header>
+      {overview?.error && <p className="chat-error" role="alert">{overview.error}</p>}
+      {showTasks ? <div className="chat-stream">
+        {tasks?.error && <p className="chat-error" role="alert">{tasks.error}</p>}
+        {tasks?.data ? (openCount ? tasks.data.channels.map(group => group.tasks.length > 0 && <section className="chat-task-group" key={group.channel}>
+          <h2>{taskTitle(group.channel)}</h2>
+          {group.tasks.map(item => <Button type="button" variant="outline" className="chat-task-row h-auto min-w-0 justify-between whitespace-normal text-left" key={item.task} onClick={() => setPane({ kind: "task", id: item.task, channel: group.channel })}>
+            <span>{item.text}</span> <TaskStatus task={item} />
+          </Button>)}
+        </section>) : <p className="chat-empty">No open tasks.</p>) : !tasks?.error && <p className="chat-empty">Loading open tasks…</p>}
+      </div> : !channel ? <div className="chat-stream"><p className="chat-empty">{!overview?.data ? "Loading conversations…" : overview.data.enrolled ? "Join or create a channel to start chatting." : "Enroll this device to open your channels."}</p>
+        {overview?.data && <a className="chat-inline-link" href="/?tools=1">Open device tools</a>}
+      </div> : <>
+        <div className="chat-stream" aria-label="Messages" onScroll={event => {
+          const list = event.currentTarget;
+          stick.current = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+        }}>
+          {timeline?.error && <p className="chat-error" role="alert">{timeline.error}</p>}
+          {timeline?.gap && <p className="chat-empty">Some older messages have expired.</p>}
+          {!messages.length && !timeline?.error && <p className="chat-empty">{timeline ? "No messages yet." : "Loading messages…"}</p>}
+          {messages.map(message => <article className="chat-message" data-own={!activity && !message.integration && message.role !== "task_update" && message.sender === device} key={message.cursor}>
+            <header><strong>{author(message)}</strong>{activity && <Button type="button" variant="link" size="xs" className="chat-context" onClick={() => select(message.channel)}>{taskTitle(message.channel)}</Button>}<time>{time(message.time)}</time></header>
+            <Text text={message.text} />
+            <Button type="button" variant="link" className="chat-thread-link" onClick={() => open(message)}>{message.role === "task" || message.role === "task_update" ? "Open task" : "Open thread"}</Button>
+          </article>)}
+          <div ref={end} />
+        </div>
+        {activity && <label className="chat-channel-picker">Post to <select value={channel.id} onChange={event => setChannel(event.target.value)}>{channels.map(item => <option value={item.id} key={item.id}>{taskTitle(item.id)}</option>)}</select></label>}
+        <Composer key={`${channel.id}/${activity ? "activity" : peer?.id ?? ""}`} destination={activity ? taskTitle(channel.id) : destination} canCreate={!peer} send={async (text, createTask) => {
+          if (createTask) {
+            const result = await api<{ task: string }>("create_task", { channel: channel.id, text });
+            setPane({ kind: "task", id: result.task, channel: channel.id });
+          } else {
+            await api("chat_send", { channel: channel.id, peer: peer?.id, text });
+            stick.current = true;
+          }
+        }} />
+      </>}
+    </section>
+    {pane && <aside className="chat-pane" aria-label={pane.kind === "task" ? "Task thread" : "Message thread"}>
+      <header><h2>{pane.kind === "task" ? "Task thread" : "Thread"}</h2><Button type="button" variant="outline" onClick={() => setPane(undefined)}>Close</Button></header>
+      <div className="chat-pane-body">
+        {pane.kind === "task" ? task ? <>
+          <div className="chat-task-meta"><TaskStatus task={task} /><span>Opened by {name(task.owner)}</span></div>
+          <Text text={task.text} />
+          {task.state.status === "claimed" && !task.ready && <p className="chat-meta">{name(task.state.holder)} · Lease until {time(task.state.expires_at)}</p>}
+          {task.updates.map(update => <article className="chat-update" key={update.request}>
+            <strong>{name(update.actor)}</strong> <span>{({ claim: "claimed", renew: "renewed the lease", progress: "posted progress", complete: "completed" } as Record<string, string>)[update.action]}</span>
+            {update.text && <Text text={update.text} />}
+          </article>)}
+        </> : <p className={thread?.error ? "chat-error" : "chat-empty"}>{thread?.error ?? "Opening task…"}</p> :
+          replies.length ? replies.map(message => <article className="chat-update" key={message.cursor}>
+            <strong>{author(message)}</strong> <time>{time(message.time)}</time><Text text={message.text} />
+          </article>) : <p className="chat-empty">No recent messages in this thread.</p>}
+      </div>
+      {pane.kind === "message" && <Composer key={pane.root.message} destination="thread" canCreate={false} reply send={async text => {
+        await api("chat_reply", { channel: pane.root.channel, peer: pane.peer, cursor: pane.root.cursor, parent: pane.root.message, text });
+      }} />}
+    </aside>}
+  </main>;
+}

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{DeliveryStore, Device, Error, Frame, Id, Result};
-use crate::interaction::chat_without_skills;
+use crate::interaction::{chat_reply, chat_without_skills};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Thread {
@@ -60,7 +60,7 @@ pub(crate) struct ChannelReplies {
 }
 
 fn channel_instruction<'a>(text: &'a str, mention: &str) -> Option<&'a str> {
-    let text = text.trim();
+    let text = chat_reply(text).map_or(text, |(_, message)| message).trim();
     if let Some(ask) = text
         .strip_prefix(":ask")
         .filter(|rest| rest.starts_with(char::is_whitespace))
@@ -233,6 +233,10 @@ impl DeliveryStore {
                 } else if thread.origin.is_none() {
                     reply_activity = Some(source);
                 }
+                let text = match chat_reply(&text) {
+                    Some((_, message)) => message.to_owned(),
+                    None => text,
+                };
                 Some((source, text, Source::DirectMessage))
             } else {
                 None

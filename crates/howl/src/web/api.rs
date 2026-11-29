@@ -21,13 +21,40 @@ use crate::{
     interaction::{LocalInteraction, Wake},
     network_client, node,
     observer::Snapshot,
-    workflow,
+    peer_names, task_threads, workflow,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Command {
     Overview,
+    ChatOverview,
+    ChatEvents {
+        channel: String,
+        peer: Option<String>,
+        after: u64,
+    },
+    ChatSend {
+        channel: String,
+        peer: Option<String>,
+        text: String,
+    },
+    ChatReply {
+        channel: String,
+        peer: Option<String>,
+        cursor: u64,
+        parent: String,
+        text: String,
+    },
+    OpenTasks,
+    TaskThread {
+        channel: String,
+        task: String,
+    },
+    CreateTask {
+        channel: String,
+        text: String,
+    },
     DeviceRequests,
     ApproveDevice {
         device: String,
@@ -130,6 +157,63 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
     let state = &web.directory;
     let interaction = LocalInteraction::new(state);
     let receipt = match input {
+        Command::ChatSend {
+            channel,
+            peer,
+            text,
+        } => {
+            let channel = id(&channel)?;
+            match peer {
+                Some(peer) => interaction.send(channel, id(&peer)?, "-", &text).await?,
+                None => interaction.post(channel, &text).await?,
+            }
+        }
+        Command::ChatReply {
+            channel,
+            peer,
+            cursor,
+            parent,
+            text,
+        } => {
+            if text.trim().is_empty() {
+                return Err(invalid("Enter a thread reply."));
+            }
+            interaction
+                .reply(
+                    id(&channel)?,
+                    peer.as_deref().map(id).transpose()?,
+                    cursor,
+                    id(&parent)?,
+                    &text,
+                )
+                .await?
+        }
+        Command::OpenTasks => {
+            let mut channels = Vec::new();
+            for channel in interaction.channels()? {
+                let list =
+                    task_threads::execute(state, channel.id, task_threads::Command::ListOpen)
+                        .await?;
+                channels.push(json!({"channel": hex::encode(channel.id), "tasks": list["tasks"]}));
+            }
+            return Ok(json!({"channels": channels}));
+        }
+        Command::TaskThread { channel, task } => {
+            return task_threads::execute(
+                state,
+                id(&channel)?,
+                task_threads::Command::Read { task },
+            )
+            .await;
+        }
+        Command::CreateTask { channel, text } => {
+            return task_threads::execute(
+                state,
+                id(&channel)?,
+                task_threads::Command::Create { text },
+            )
+            .await;
+        }
         Command::DeviceRequests => {
             return serde_json::to_value(network_client::device_requests(state).await?)
                 .map_err(io::Error::other);
@@ -207,6 +291,37 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
     let interaction = LocalInteraction::new(state);
     match input {
         Command::Overview => overview(state, &identity),
+        Command::ChatOverview => chat_overview(state, &interaction),
+        Command::ChatEvents {
+            channel,
+            peer,
+            after,
+        } => {
+            let peer = peer.as_deref().map(id).transpose()?;
+            let mut page = interaction.chat_event_page(id(&channel)?, peer, after, 96)?;
+            page.events.retain_mut(|event| {
+                let message = &mut event.message;
+                if message.role == Some("cancel")
+                    || (message.role.is_none() && message.text.starts_with(task_threads::PREFIX))
+                {
+                    return false;
+                }
+                if matches!(message.role, Some("task" | "task_update")) {
+                    let Some((_, body)) = message.text.split_once('\n') else {
+                        return false;
+                    };
+                    message.text = body.to_owned();
+                } else if message.role.is_none() {
+                    let body = crate::interaction::chat_without_skills(&message.text);
+                    message.text = body.strip_prefix(":ask ").unwrap_or(body).to_owned();
+                }
+                true
+            });
+            Ok(
+                json!({"events": page.events, "cursor": page.cursor, "more": page.more,
+                "gap": page.gap, "reply_activity_until": page.reply_activity_until}),
+            )
+        }
         Command::Create { peers } => {
             let peers = peers
                 .iter()
@@ -287,10 +402,40 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         Command::Send { .. }
         | Command::Wake { .. }
         | Command::Grant { .. }
+        | Command::ChatSend { .. }
+        | Command::ChatReply { .. }
+        | Command::OpenTasks
+        | Command::TaskThread { .. }
+        | Command::CreateTask { .. }
         | Command::DeviceRequests
         | Command::ApproveDevice { .. }
         | Command::DenyDevice { .. } => Err(io::Error::other("Invalid local command")),
     }
+}
+
+fn chat_overview(state: &Path, interaction: &LocalInteraction<'_>) -> io::Result<Value> {
+    let device = interaction.device()?;
+    let names = peer_names::load(state);
+    let channels = if device.enrolled {
+        interaction.channels()?
+    } else {
+        Vec::new()
+    };
+    let channels: Vec<_> = channels
+        .into_iter()
+        .map(|channel| {
+            let peers: Vec<_> = channel
+                .peers
+                .into_iter()
+                .map(|peer| {
+                    let id = hex::encode(peer);
+                    json!({"id": id, "name": names.get(&id)})
+                })
+                .collect();
+            json!({"id": hex::encode(channel.id), "peers": peers})
+        })
+        .collect();
+    Ok(json!({"device": hex::encode(device.id), "enrolled": device.enrolled, "channels": channels}))
 }
 
 fn overview(state: &Path, identity: &LocalIdentity) -> io::Result<Value> {

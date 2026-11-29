@@ -20,6 +20,7 @@ const MAX_TEXT: usize = 4096;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     List,
+    ListOpen,
     Read {
         task: String,
     },
@@ -210,7 +211,7 @@ pub async fn execute(state: &Path, channel: Id, command: Command) -> io::Result<
     let roster = Channel::load(state, &identity, &channel)?;
     let write = !matches!(
         command,
-        Command::Read { .. } | Command::List | Command::Outcome { .. }
+        Command::Read { .. } | Command::List | Command::ListOpen | Command::Outcome { .. }
     );
     if !permission(&roster, local.device_id(), write) {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -219,9 +220,9 @@ pub async fn execute(state: &Path, channel: Id, command: Command) -> io::Result<
     let store = node::open_delivery(state, &StateDirectory::open(state)?, &local)?;
     let sender = hex::encode(local.device_id());
     match command {
-        Command::List => Ok(json!({
+        Command::List | Command::ListOpen => Ok(json!({
             "you": sender,
-            "tasks": store.list_tasks(channel, epoch, node::unix_time()?).map_err(io::Error::other)?,
+            "tasks": store.list_tasks(channel, epoch, node::unix_time()?, matches!(command, Command::ListOpen)).map_err(io::Error::other)?,
         })),
         Command::Read { task } => {
             let root = store
