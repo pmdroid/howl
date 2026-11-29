@@ -413,21 +413,14 @@ async fn native_team_devices_join_from_browser_links_and_exchange_messages() {
     let channel = string(&view, "network");
     let mut owner_mesh = cli.start_mesh(&path).await;
     let mut guest_mesh = cli.start_mesh(&guest).await;
-    for (sender, recipient, peer, message) in [
-        (
-            &guest,
-            &path,
-            string(&view, "device"),
-            "hello from teammate",
-        ),
-        (
-            &path,
-            &guest,
-            string(&claimed, "device"),
-            "hello from owner",
-        ),
+    for (sender, recipient, message) in [
+        (&guest, &path, "hello from teammate"),
+        (&path, &guest, "hello from owner"),
     ] {
-        success_text(cli.send(sender, channel, peer, message).await);
+        howl::interaction::LocalInteraction::new(sender)
+            .post(proof::decode(channel).unwrap(), message)
+            .await
+            .unwrap();
         timeout(Duration::from_secs(25), async {
             loop {
                 let received = success_text(cli.run(&["read"], recipient, &[channel]).await);

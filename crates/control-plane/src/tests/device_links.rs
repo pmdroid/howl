@@ -417,7 +417,7 @@ async fn team_invite_requires_the_target_github_account_and_owner_approval() {
         .await,
         StatusCode::NO_CONTENT
     );
-    for operation in ["network-approve", "network-register", "enrollment-upload"] {
+    for operation in ["network-approve", "network-register", "enrollment"] {
         assert_eq!(
             guest
                 .http
