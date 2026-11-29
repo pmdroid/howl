@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::{self, IsTerminal},
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
@@ -34,9 +34,8 @@ use tokio::{
 
 use crate::{
     delivery::DeliveryStatus,
-    identity::StateDirectory,
     interaction::{ChannelSummary, Event, EventPage, LocalDevice, LocalInteraction, Wake},
-    node,
+    node, peer_names,
     project::{self, Project},
 };
 
@@ -118,6 +117,7 @@ struct WorkflowView {
 struct Catalog {
     device: io::Result<LocalDevice>,
     channels: io::Result<Vec<ChannelSummary>>,
+    peer_labels: BTreeMap<String, String>,
 }
 
 struct ViewUpdate {
@@ -145,6 +145,7 @@ impl RefreshRequest {
         let catalog = self.catalog.then(|| Catalog {
             device: local.device(),
             channels: local.channels(),
+            peer_labels: peer_names::load(state),
         });
         let view = self.conversation.map(|(key @ (channel, peer), cursor)| {
             let page = local.event_page(channel, peer, cursor, 32);
@@ -186,7 +187,7 @@ struct App {
     peer: Option<Id>,
     views: HashMap<Conversation, ConversationView>,
     routes: HashMap<Id, String>,
-    peer_labels: HashMap<String, String>,
+    peer_labels: BTreeMap<String, String>,
     projects: HashMap<Id, Project>,
     draft: String,
     notice: String,
@@ -212,7 +213,7 @@ impl App {
             peer: None,
             views: HashMap::new(),
             routes: HashMap::new(),
-            peer_labels: HashMap::new(),
+            peer_labels: BTreeMap::new(),
             projects: HashMap::new(),
             draft: String::new(),
             notice: String::new(),
@@ -240,12 +241,16 @@ impl App {
             .map_or(&[], |channel| channel.peers.as_slice())
     }
 
-    fn peer_label(&self, peer: &Id) -> String {
-        let id = hex::encode(peer);
+    fn named_peer(&self, id: &str) -> Option<String> {
         self.peer_labels
-            .get(&id)
+            .get(id)
             .map(|label| visible(label).chars().take(32).collect::<String>())
             .filter(|label| !label.trim().is_empty())
+    }
+
+    fn peer_label(&self, peer: &Id) -> String {
+        let id = hex::encode(peer);
+        self.named_peer(&id)
             .unwrap_or_else(|| short(&id).to_owned())
     }
 
@@ -274,9 +279,15 @@ impl App {
     }
 
     fn update(&mut self, update: Update) {
-        if let Some(Catalog { device, channels }) = update.catalog {
+        if let Some(Catalog {
+            device,
+            channels,
+            peer_labels,
+        }) = update.catalog
+        {
             let previous = self.conversation();
             self.device = device.ok();
+            self.peer_labels = peer_labels;
             match channels {
                 Ok(channels) => {
                     self.channels = channels;
@@ -1054,11 +1065,6 @@ pub async fn run(state: &Path) -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     let mut app = App::new();
-    app.peer_labels = StateDirectory::open(state)
-        .and_then(|state| state.read_bounded("peer-labels.json", 16 * 1024))
-        .ok()
-        .and_then(|labels| serde_json::from_slice(&labels).ok())
-        .unwrap_or_default();
     let result = drive(state, &mut terminal, &mut app).await;
     drop(terminal);
     drop(cleanup);
@@ -1333,7 +1339,15 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
                 short(&project.commit)
             )
         });
-    frame.render_widget(Paragraph::new(format!("Howl · {mesh}{repository}")), header);
+    let device = app
+        .device
+        .as_ref()
+        .and_then(|device| app.named_peer(&hex::encode(device.id)))
+        .map_or_else(String::new, |name| format!(" · {name}"));
+    frame.render_widget(
+        Paragraph::new(format!("Howl{device} · {mesh}{repository}")),
+        header,
+    );
 
     if app.focus == Focus::Device {
         hits.0.push((body, Hit::Pane(Focus::Device)));
@@ -1714,9 +1728,12 @@ fn status_text(app: &App) -> String {
 fn draw_device(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines = Vec::new();
     if let Some(device) = &app.device {
+        let id = hex::encode(device.id);
+        if let Some(name) = app.named_peer(&id) {
+            lines.push(name);
+        }
         lines.push(format!(
-            "Device {}  {}",
-            hex::encode(device.id),
+            "Device {id}  {}",
             if device.enrolled {
                 "Enrolled"
             } else {

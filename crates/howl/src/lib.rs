@@ -27,6 +27,7 @@ pub mod discovery_client;
 pub mod network_client;
 pub mod observer;
 pub mod ongoing;
+mod peer_names;
 pub mod presence;
 
 pub mod managed_acp;
