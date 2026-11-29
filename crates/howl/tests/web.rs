@@ -130,9 +130,9 @@ async fn fixed_web_port_reopens_with_a_fresh_session() {
     let (_process, reopened) = start();
     assert_eq!(reopened.origin, format!("http://127.0.0.1:{port}"));
     assert_eq!(reopened.origin, original.origin);
-    let expired = original
+    let expired = reopened
         .request(json!({"action":"chat_overview"}))
-        .header(header::ORIGIN, &original.origin)
+        .header(header::ORIGIN, &reopened.origin)
         .bearer_auth(&original.token)
         .send()
         .await
