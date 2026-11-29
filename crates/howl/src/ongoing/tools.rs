@@ -7,6 +7,7 @@ pub(crate) struct WorkTools {
     state: PathBuf,
     thread: OngoingThread,
     peers: Vec<AgentPeer>,
+    channel_mode: bool,
     task_threads: bool,
     asking_turn: AtomicI64,
     sending_peer: Arc<tokio::sync::Mutex<()>>,
@@ -50,11 +51,8 @@ impl WorkTools {
         Arc::new(Self {
             state,
             thread,
-            peers: if channel_mode {
-                Vec::new()
-            } else {
-                conversation.peers.clone()
-            },
+            peers: conversation.peers.clone(),
+            channel_mode,
             task_threads: conversation.channel_replies.is_some() && thread.origin.is_none(),
             asking_turn: AtomicI64::new(0),
             sending_peer,
@@ -65,7 +63,9 @@ impl WorkTools {
         self.asking_turn.store(
             if matches!(
                 source,
-                OngoingSource::DirectMessage | OngoingSource::Schedule
+                OngoingSource::DirectMessage
+                    | OngoingSource::Schedule
+                    | OngoingSource::ChannelMessage
             ) {
                 turn
             } else {
@@ -105,17 +105,35 @@ impl WorkTools {
         }
         let now = i64::try_from(node::unix_time()?).map_err(io::Error::other)?;
         let _sending = self.sending_peer.lock().await;
-        let store = self.authorized_store()?;
+        let (identity, roster) = self.authorized_channel()?;
+        let directory = StateDirectory::open(&self.state)?;
+        let store = node::open_delivery(&self.state, &directory, &identity.certificate())?;
+        let mut channel = self.thread.channel;
+        if self.channel_mode {
+            let sender = store
+                .channel_turn_sender(self.thread.scope, turn)
+                .map_err(io::Error::other)?;
+            if !node::can_respond(&roster, &peer.id)
+                || !sender.is_some_and(|sender| {
+                    node::can_respond(&roster, &sender)
+                        && !self.peers.iter().any(|peer| peer.id == sender)
+                })
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            channel = super::peer_reply_channel(&self.state, &identity, &roster)?.0;
+        }
         if store
-            .peer_pending(self.thread.scope, now)
+            .peer_pending(self.thread.scope, now, self.channel_mode.then_some(peer.id))
             .map_err(io::Error::other)?
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         drop(store);
+        let text = format!("{}{text}", crate::interaction::PEER_REQUEST);
         let receipt = node::send(
             &self.state,
-            self.thread.channel,
+            channel,
             peer.id,
             peer.route.as_deref().unwrap_or("-"),
             &text,
@@ -139,6 +157,12 @@ impl WorkTools {
     }
 
     fn authorized_store(&self) -> io::Result<DeliveryStore> {
+        let (identity, _) = self.authorized_channel()?;
+        let directory = StateDirectory::open(&self.state)?;
+        node::open_delivery(&self.state, &directory, &identity.certificate())
+    }
+
+    fn authorized_channel(&self) -> io::Result<(LocalIdentity, Channel)> {
         let identity = LocalIdentity::load_or_create(&self.state)?;
         let roster = Channel::load(&self.state, &identity, &self.thread.channel)?;
         let local = identity.certificate();
@@ -151,14 +175,45 @@ impl WorkTools {
         if roster.epoch() != self.thread.epoch || !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let directory = StateDirectory::open(&self.state)?;
-        node::open_delivery(&self.state, &directory, &local)
+        Ok((identity, roster))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_generated_turns_cannot_start_more_peer_requests() {
+        let tools = WorkTools {
+            state: PathBuf::new(),
+            thread: OngoingThread {
+                scope: [1; 32],
+                channel: [2; 32],
+                peer: crate::delivery::Device {
+                    account: [3; 32],
+                    device: [4; 32],
+                },
+                epoch: 1,
+                origin: None,
+            },
+            peers: Vec::new(),
+            channel_mode: true,
+            task_threads: false,
+            asking_turn: AtomicI64::new(0),
+            sending_peer: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        tools.set_source(OngoingSource::ChannelMessage, 7);
+        assert_eq!(tools.asking_turn.load(Ordering::Acquire), 7);
+        for source in [
+            OngoingSource::PeerRequest,
+            OngoingSource::PeerReply,
+            OngoingSource::ChannelPeerReply,
+        ] {
+            tools.set_source(source, 8);
+            assert_eq!(tools.asking_turn.load(Ordering::Acquire), 0);
+        }
+    }
 
     #[test]
     fn resolves_only_configured_ids_and_unambiguous_names() {

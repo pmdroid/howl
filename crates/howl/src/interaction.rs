@@ -15,6 +15,12 @@ use crate::{
 pub(crate) const SKILL_ATTACHMENTS: &str = "\n\n---\n\nAttached skill instructions\n\n";
 pub(crate) const SKILL_HEADING: &str = "### $";
 const CHAT_REPLY: &str = ":howl-reply/v1 ";
+pub(crate) const PEER_REQUEST: &str = ":howl-peer-request/v1\n";
+
+pub(crate) fn peer_request(text: &str) -> Option<&str> {
+    text.strip_prefix(PEER_REQUEST)
+        .filter(|message| !message.trim().is_empty())
+}
 
 pub(crate) fn chat_reply(text: &str) -> Option<(&str, &str)> {
     let (parent, message) = text.strip_prefix(CHAT_REPLY)?.split_once('\n')?;
@@ -110,7 +116,7 @@ impl From<ChannelMessage> for Message {
                     message.in_reply_to = Some(parent.to_owned());
                     message_text.to_owned()
                 } else {
-                    text
+                    peer_request(&text).map(str::to_owned).unwrap_or(text)
                 }
             }
             Body::AgentReply(reply) => {

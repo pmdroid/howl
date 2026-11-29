@@ -333,7 +333,7 @@ where
                         revision: parent.revision.clone(),
                         _retired_work: None,
                         _retired_work_controls: None,
-                        peers: Vec::new(),
+                        peers: parent.peers.iter().filter(|peer| node::can_respond(&roster, &peer.id)).cloned().collect(),
                         schedules: Vec::new(),
                         member_channel: Some(creator),
                     });
@@ -436,22 +436,30 @@ where
         });
         let now = i64::try_from(node::unix_time()?).map_err(io::Error::other)?;
         let input = if let Some(rules) = channel_rules {
-            let members = if conversation.member_channel.is_some() {
+            let (members, reply_channel) = if conversation.member_channel.is_some() {
                 let Ok(roster) = Channel::load(&context.state, &context.identity, &thread.channel)
                 else {
                     continue;
                 };
-                Some(
-                    roster
-                        .members()
-                        .iter()
-                        .map(|peer| *peer.device_id())
-                        .collect::<Vec<_>>(),
+                let reply_channel =
+                    match peer_reply_channel(&context.state, &context.identity, &roster) {
+                        Ok(channel) => channel,
+                        Err(_) => continue,
+                    };
+                (
+                    Some(
+                        roster
+                            .members()
+                            .iter()
+                            .map(|peer| *peer.device_id())
+                            .collect::<Vec<_>>(),
+                    ),
+                    reply_channel,
                 )
             } else {
-                None
+                (None, (thread.channel, thread.epoch))
             };
-            delivery.next_channel_turn(thread, rules, members.as_deref())
+            delivery.next_channel_turn(thread, rules, members.as_deref(), reply_channel, now)
         } else {
             delivery.next_ongoing(
                 thread,
@@ -471,8 +479,10 @@ where
         let Some(input) = input.map_err(io::Error::other)? else {
             continue;
         };
-        if input.source == OngoingSource::DirectMessage
-            && input.text.starts_with("/thread ")
+        if matches!(
+            input.source,
+            OngoingSource::DirectMessage | OngoingSource::PeerRequest
+        ) && input.text.starts_with("/thread ")
             && input.shared.is_none()
         {
             delivery
@@ -607,6 +617,21 @@ fn scoped_thread(mut thread: OngoingThread, channel_mode: bool) -> OngoingThread
     thread
 }
 
+fn peer_reply_channel(
+    state: &Path,
+    identity: &LocalIdentity,
+    roster: &Channel,
+) -> io::Result<(Id, u64)> {
+    let mut resolved = (*roster.id(), roster.epoch());
+    let mut parent = member::details(roster).map(|(source, _, _)| source);
+    while let Some(source) = parent {
+        let channel = Channel::load(state, identity, &source)?;
+        resolved = (source, channel.epoch());
+        parent = member::details(&channel).map(|(source, _, _)| source);
+    }
+    Ok(resolved)
+}
+
 async fn turn<F>(
     context: &AgentContext<F>,
     conversation: &Conversation,
@@ -629,8 +654,11 @@ where
             if (thread.origin.is_none() && conversation.channel_replies.is_some())
                 || (!channel_mode && !conversation.peers.is_empty())
             {
-                let work_thread = authorized(context, conversation, thread.origin)?;
-                if scoped_thread(work_thread, channel_mode).scope != thread.scope {
+                let work_thread = scoped_thread(
+                    authorized(context, conversation, thread.origin)?,
+                    channel_mode,
+                );
+                if work_thread.scope != thread.scope {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 harness = harness.with_work_tools(WorkTools::new(

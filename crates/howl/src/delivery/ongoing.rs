@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{DeliveryStore, Device, Error, Frame, Id, Result};
-use crate::interaction::chat_reply;
+use crate::interaction::{chat_reply, peer_request};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Thread {
@@ -36,14 +36,16 @@ pub(crate) struct Input {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Source {
     DirectMessage,
+    PeerRequest,
     ChannelMessage,
+    ChannelPeerReply,
     Schedule,
     PeerReply,
 }
 
 impl Source {
     pub(crate) fn in_channel(self) -> bool {
-        self == Self::ChannelMessage
+        matches!(self, Self::ChannelMessage | Self::ChannelPeerReply)
     }
 }
 
@@ -135,19 +137,18 @@ impl DeliveryStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let peer_reply = tx.query_row(
-            "SELECT p.message, i.message, i.body, parent.turn, c.shared, p.peer, original.input FROM ongoing_peer_requests p
-             LEFT JOIN ongoing_peer_parents parent USING(scope,message)
-             LEFT JOIN ongoing_turns original ON original.id = parent.turn
-             LEFT JOIN ongoing_turn_context c ON c.turn = parent.turn
-             JOIN agent_replies a ON a.in_reply_to = p.message
-             JOIN inbox i ON i.id = a.cursor AND i.kind = 3 AND i.body IS NOT NULL
-             JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 0 AND e.recipient = ?2
-             WHERE p.scope = ?1 AND substr(i.stream, 1, 32) = ?3 AND substr(i.stream, 65, 32) = p.peer
-                 AND i.epoch = ?4 AND p.expires > ?5 AND (c.shared IS NULL OR c.shared = ?6)
-             ORDER BY i.id LIMIT 1", params![thread.scope, self.local.encode(), thread.channel, thread.epoch.to_be_bytes(), now,shared_thread.map(|shared| shared.id)],
-            |row| Ok((row.get::<_, Id>(0)?, row.get::<_, Id>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, Option<Id>>(4)?, row.get::<_, Id>(5)?, row.get::<_, Option<String>>(6)?)),
-        ).optional()?;
+        if let Some(input) = take_peer_reply(
+            &tx,
+            self.local,
+            thread,
+            (thread.channel, thread.epoch),
+            shared_thread.map(|shared| shared.id),
+            now,
+            false,
+        )? {
+            tx.commit()?;
+            return Ok(Some(input));
+        }
         let mut due = None;
         for schedule in schedules {
             tx.execute(
@@ -168,25 +169,10 @@ impl DeliveryStore {
             }
         }
         let mut github_pull_requests = None;
-        let mut parent = None;
         let mut shared = None;
         let mut reply_activity = None;
-        let mut sender = thread.origin.unwrap_or(thread.peer.device);
-        let selected = if let Some((request, reply, text, original, context, peer, question)) =
-            peer_reply
-        {
-            sender = peer;
-            parent = original;
-            shared = context;
-            let text =
-                serde_json::json!({"peer":hex::encode(sender), "reply":text, "original_question":question})
-                    .to_string();
-            tx.execute(
-                "DELETE FROM ongoing_peer_requests WHERE scope = ?1 AND message = ?2",
-                params![thread.scope, request],
-            )?;
-            Some((reply, text, Source::PeerReply))
-        } else if let Some((due, schedule)) = due {
+        let sender = thread.origin.unwrap_or(thread.peer.device);
+        let selected = if let Some((due, schedule)) = due {
             github_pull_requests.clone_from(&schedule.github_pull_requests);
             let source = Sha256::new()
                 .chain_update(b"howl/scheduled-turn/v1\0")
@@ -232,7 +218,11 @@ impl DeliveryStore {
                     Some((_, message)) => message.to_owned(),
                     None => text,
                 };
-                Some((source, text, Source::DirectMessage))
+                let (text, kind) = match peer_request(&text) {
+                    Some(message) => (message.to_owned(), Source::PeerRequest),
+                    None => (text, Source::DirectMessage),
+                };
+                Some((source, text, kind))
             } else {
                 None
             }
@@ -243,7 +233,7 @@ impl DeliveryStore {
                 params![thread.scope, message, source == Source::Schedule, text],
             )?;
             let id = tx.last_insert_rowid();
-            if source == Source::DirectMessage
+            if matches!(source, Source::DirectMessage | Source::PeerRequest)
                 && let Some(context) = shared_thread
                 && text
                     .strip_prefix("/thread ")
@@ -255,8 +245,8 @@ impl DeliveryStore {
                 shared = Some(context.id);
             }
             tx.execute(
-                "INSERT INTO ongoing_turn_context (turn, shared, parent, sender) VALUES (?1, ?2, ?3, ?4)",
-                params![id, shared, parent, sender],
+                "INSERT INTO ongoing_turn_context (turn, shared, parent, sender) VALUES (?1, ?2, NULL, ?3)",
+                params![id, shared, sender],
             )?;
             Some(Input {
                 github_pull_requests,
@@ -292,10 +282,18 @@ impl DeliveryStore {
         thread: Thread,
         rules: &ChannelReplies,
         members: Option<&[Id]>,
+        reply_channel: (Id, u64),
+        now: i64,
     ) -> Result<Option<Input>> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(input) =
+            take_peer_reply(&tx, self.local, thread, reply_channel, None, now, true)?
+        {
+            tx.commit()?;
+            return Ok(Some(input));
+        }
         let mut scanned = None;
         let message = {
             let mut statement = tx.prepare(
@@ -356,12 +354,10 @@ impl DeliveryStore {
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO ongoing_channel_turns VALUES (?1)", [id])?;
-        if members.is_some() {
-            tx.execute(
-                "INSERT INTO ongoing_turn_context (turn, sender) VALUES (?1, ?2)",
-                params![id, sender],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO ongoing_turn_context (turn, sender) VALUES (?1, ?2)",
+            params![id, sender],
+        )?;
         tx.commit()?;
         Ok(Some(Input {
             github_pull_requests: None,
@@ -462,16 +458,30 @@ impl DeliveryStore {
         ).optional()?)
     }
 
-    pub(crate) fn peer_pending(&self, scope: Id, now: i64) -> Result<bool> {
+    pub(crate) fn peer_pending(&self, scope: Id, now: i64, peer: Option<Id>) -> Result<bool> {
         self.connection.execute(
             "DELETE FROM ongoing_peer_requests WHERE scope = ?1 AND expires <= ?2",
             params![scope, now],
         )?;
         Ok(self.connection.query_row(
-            "SELECT COUNT(*) >= 2 FROM ongoing_peer_requests WHERE scope = ?1",
-            [scope],
+            "SELECT COUNT(*) >= 2 OR COALESCE(MAX(peer = ?2), 0) FROM ongoing_peer_requests WHERE scope = ?1",
+            params![scope, peer],
             |row| row.get(0),
         )?)
+    }
+
+    pub(crate) fn channel_turn_sender(&self, scope: Id, turn: i64) -> Result<Option<Id>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT context.sender FROM ongoing_turn_context context
+             JOIN ongoing_turns t ON t.id = context.turn
+             JOIN ongoing_channel_turns c ON c.turn = t.id
+             WHERE t.id = ?1 AND t.scope = ?2 AND t.finished = 0 AND context.parent IS NULL",
+                params![turn, scope],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub(crate) fn expect_peer_reply(
@@ -494,6 +504,91 @@ impl DeliveryStore {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn take_peer_reply(
+    tx: &Connection,
+    local: Device,
+    thread: Thread,
+    reply_channel: (Id, u64),
+    shared: Option<Id>,
+    now: i64,
+    in_channel: bool,
+) -> Result<Option<Input>> {
+    let receipt = tx
+        .query_row(
+            "SELECT p.message, i.message, i.body, parent.turn, c.shared, p.peer, original.input
+         FROM ongoing_peer_requests p
+         LEFT JOIN ongoing_peer_parents parent USING(scope,message)
+         LEFT JOIN ongoing_turns original ON original.id = parent.turn
+         LEFT JOIN ongoing_turn_context c ON c.turn = parent.turn
+         JOIN agent_replies a ON a.in_reply_to = p.message
+         JOIN inbox i ON i.id = a.cursor AND i.kind = 3 AND i.body IS NOT NULL
+         JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 0 AND e.recipient = ?2
+         WHERE p.scope = ?1 AND substr(i.stream, 1, 32) = ?3 AND substr(i.stream, 65, 32) = p.peer
+           AND i.epoch = ?4 AND p.expires > ?5 AND (c.shared IS NULL OR c.shared = ?6)
+           AND (NOT ?7 OR (original.finished = 1 AND NOT EXISTS (
+               SELECT 1 FROM ongoing_turns next JOIN ongoing_turn_context ctx ON ctx.turn = next.id
+               WHERE ctx.parent = original.id AND next.finished = 0
+           )))
+         ORDER BY i.id LIMIT 1",
+            params![
+                thread.scope,
+                local.encode(),
+                reply_channel.0,
+                reply_channel.1.to_be_bytes(),
+                now,
+                shared,
+                in_channel
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Id>(0)?,
+                    row.get::<_, Id>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<Id>>(4)?,
+                    row.get::<_, Id>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((request, message, reply, parent, shared, sender, question)) = receipt else {
+        return Ok(None);
+    };
+    let text = serde_json::json!({"peer":hex::encode(sender), "reply":reply, "original_question":question}).to_string();
+    tx.execute(
+        "INSERT INTO ongoing_turns (scope, source, scheduled, input) VALUES (?1, ?2, 0, ?3)",
+        params![thread.scope, message, text],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO ongoing_turn_context (turn, shared, parent, sender) VALUES (?1, ?2, ?3, ?4)",
+        params![id, shared, parent, sender],
+    )?;
+    if in_channel {
+        tx.execute("INSERT INTO ongoing_channel_turns VALUES (?1)", [id])?;
+    }
+    tx.execute(
+        "DELETE FROM ongoing_peer_requests WHERE scope = ?1 AND message = ?2",
+        params![thread.scope, request],
+    )?;
+    let source = if in_channel {
+        Source::ChannelPeerReply
+    } else {
+        Source::PeerReply
+    };
+    Ok(Some(Input {
+        github_pull_requests: None,
+        id,
+        message,
+        shared,
+        sender,
+        source,
+        text,
+        reply_activity: None,
+    }))
 }
 
 pub(super) fn publication(
@@ -609,7 +704,13 @@ mod tests {
         };
         for (id, text) in [(3, "hey"), (4, "@claude-code check this")] {
             let input = store
-                .next_channel_turn(thread, &rules, Some(&members))
+                .next_channel_turn(
+                    thread,
+                    &rules,
+                    Some(&members),
+                    (thread.channel, thread.epoch),
+                    1,
+                )
                 .unwrap()
                 .unwrap();
             assert_eq!(input.message, [id; 32]);
@@ -618,7 +719,129 @@ mod tests {
         }
         assert!(
             store
-                .next_channel_turn(thread, &rules, Some(&members))
+                .next_channel_turn(
+                    thread,
+                    &rules,
+                    Some(&members),
+                    (thread.channel, thread.epoch),
+                    1
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn named_channel_peer_reviews_continue_the_original_public_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Device {
+            account: [1; 32],
+            device: [2; 32],
+        };
+        let author = [3; 32];
+        let thread = Thread {
+            channel: [4; 32],
+            scope: [5; 32],
+            peer: local,
+            epoch: 1,
+            origin: None,
+        };
+        let source = ([6; 32], 3_u64);
+        let original = [7; 32];
+        let mut store =
+            DeliveryStore::open(&directory.path().join("delivery.db"), &[9; 32], local).unwrap();
+        store.prepare_thread(thread, true).unwrap();
+        store.connection.execute(
+            "INSERT INTO ongoing_turns (id, scope, source, scheduled, input) VALUES (1, ?1, ?2, 0, 'Review this plan')",
+            params![thread.scope, original],
+        ).unwrap();
+        store
+            .connection
+            .execute("INSERT INTO ongoing_channel_turns VALUES (1)", [])
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO ongoing_turn_context(turn,sender) VALUES (1,?1)",
+                [author],
+            )
+            .unwrap();
+        assert_eq!(
+            store.channel_turn_sender(thread.scope, 1).unwrap(),
+            Some(author)
+        );
+        for (request, peer) in [(10, 20), (11, 21)] {
+            store
+                .expect_peer_reply(thread.scope, [request; 32], [peer; 32], 50, 1)
+                .unwrap();
+        }
+        assert!(
+            store
+                .peer_pending(thread.scope, 10, Some([20; 32]))
+                .unwrap()
+        );
+        for (request, sender) in [(10_u8, 22_u8), (10, 20), (11, 21)] {
+            let stream = [source.0, local.account, [sender; 32], [0; 32]];
+            store.connection.execute(
+                "INSERT INTO inbox(stream,message,sequence,epoch,received,expires,digest,kind,body)
+                 VALUES (?1,?2,?3,?4,x'00',x'00',x'00',3,'Looks good')",
+                params![stream.as_flattened(), [sender; 32], [sender], source.1.to_be_bytes()],
+            ).unwrap();
+            let cursor = store.connection.last_insert_rowid();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO channel_event_addresses VALUES (?1,0,?2)",
+                    params![cursor, local.encode()],
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO agent_replies VALUES (?1,?2,1,?3,?4)",
+                    params![cursor, [sender; 32], [request; 32], [0_u8; 32]],
+                )
+                .unwrap();
+        }
+        let rules = ChannelReplies {
+            mention: "helper".to_owned(),
+        };
+        let members = [local.device, author];
+        assert!(
+            store
+                .next_channel_turn(thread, &rules, Some(&members), source, 10)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .finish_ongoing(1, "Queued both reviews", true)
+            .unwrap();
+        publish(&store.connection, 1, [8; 32]).unwrap();
+        for peer in [20, 21] {
+            let input = store
+                .next_channel_turn(thread, &rules, Some(&members), source, 10)
+                .unwrap()
+                .unwrap();
+            assert_eq!(input.sender, [peer; 32]);
+            assert!(input.source == Source::ChannelPeerReply);
+            assert!(input.text.contains("Review this plan"));
+            assert!(
+                store
+                    .next_channel_turn(thread, &rules, Some(&members), source, 10)
+                    .unwrap()
+                    .is_none()
+            );
+            store
+                .finish_ongoing(input.id, "Here is the review", true)
+                .unwrap();
+            let publication = store.pending_ongoing(thread.scope).unwrap().unwrap();
+            assert!(publication.in_channel);
+            assert_eq!(publication.source, original);
+            publish(&store.connection, input.id, [peer + 20; 32]).unwrap();
+        }
+        assert!(
+            store
+                .next_channel_turn(thread, &rules, Some(&members), source, 10)
                 .unwrap()
                 .is_none()
         );
