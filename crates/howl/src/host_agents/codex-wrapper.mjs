@@ -57,7 +57,7 @@ const work = process.env.HOWL_WORK_TOOLS === "1";
 if (editable || work) {
   const tools = ["read_file", "list_directory"];
   if (editable) tools.push("write_file", "delete_file", "run_tests");
-  if (work) tools.push("start_work", "send_peer", "task_thread");
+  if (work) tools.push("send_peer", "task_thread");
   cli.push("-c", "mcp_servers.howl_repository.enabled_tools=" + JSON.stringify(tools),
     "-c", 'mcp_servers.howl_repository.default_tools_approval_mode="approve"',
     "-c", "mcp_servers.howl_repository.tool_timeout_sec=45");

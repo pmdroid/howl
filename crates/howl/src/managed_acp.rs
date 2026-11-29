@@ -1124,9 +1124,7 @@ async fn drive_v1(
                     && matches!(
                         request.tool_call.fields.name.as_deref(),
                         Some(
-                            "mcp__howl_repository__start_work"
-                                | "howl_repository_start_work"
-                                | "mcp__howl_repository__send_peer"
+                            "mcp__howl_repository__send_peer"
                                 | "howl_repository_send_peer"
                                 | "mcp__howl_repository__task_thread"
                                 | "howl_repository_task_thread"

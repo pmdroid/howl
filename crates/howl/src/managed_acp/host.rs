@@ -300,11 +300,7 @@ impl HostOpenCode {
             ]);
         }
         if work {
-            tools.extend([
-                "howl_repository_start_work",
-                "howl_repository_send_peer",
-                "howl_repository_task_thread",
-            ]);
+            tools.extend(["howl_repository_send_peer", "howl_repository_task_thread"]);
         }
         let mut permissions = vec![rule("*", "*", "deny")];
         permissions.extend(tools.iter().map(|name| rule(name, "*", "allow")));
