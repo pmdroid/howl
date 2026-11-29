@@ -261,11 +261,6 @@ pub(crate) async fn send_channel(state: &Path, channel: Id, text: &str) -> io::R
     request_message(state, channel, [0; 32], "-", b'C', text.as_bytes()).await
 }
 
-pub(crate) async fn send_task_report(state: &Path, channel: Id, text: &str) -> io::Result<String> {
-    StateDirectory::open(state)?;
-    request_message(state, channel, [0; 32], "-", b'J', text.as_bytes()).await
-}
-
 pub(crate) async fn request_peer_cancel(
     state: &Path,
     channel: Id,
@@ -512,7 +507,7 @@ fn queue(
     if matches!(*command, b'I' | b'P' | b'T') && route.is_some() {
         return Err(invalid("integration operations require a signed route"));
     }
-    let post = matches!(*command, b'C' | b'P' | b'J');
+    let post = matches!(*command, b'C' | b'P');
     if post && (*peer != [0; 32] || route.is_some()) {
         return Err(invalid(
             "channel posts use the current signed recipients and routes",
@@ -533,7 +528,7 @@ fn queue(
         integration: None,
     };
     match command {
-        b'S' | b'I' | b'C' | b'P' | b'J' => {
+        b'S' | b'I' | b'C' | b'P' => {
             let (integration, body) = if matches!(*command, b'I' | b'P') {
                 let ([length], body) = body
                     .split_first_chunk()
@@ -558,22 +553,6 @@ fn queue(
             };
             if text.is_empty() || text.len() > text_limit {
                 return Err(invalid("invalid chat length"));
-            }
-            if *command == b'J' {
-                let task = crate::task_threads::report_task(text)?;
-                let roster = Channel::load(state, identity, channel)?;
-                let local = identity.certificate();
-                if !roster.allows(local.device_id(), ChannelPermission::Send)
-                    || !roster.allows(local.device_id(), ChannelPermission::Receive)
-                {
-                    return Err(forbidden("task reports require current channel membership"));
-                }
-                if let Some(message) = delivery
-                    .sent_task_report(*channel, roster.epoch(), task, text)
-                    .map_err(io::Error::other)?
-                {
-                    return Ok(format!("queued {}", hex::encode(message)));
-                }
             }
             queue_frame(
                 state,
