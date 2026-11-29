@@ -120,6 +120,27 @@ fn cursor_deduplicates_reconnect_and_permission_loss_clears_the_view() {
 }
 
 #[test]
+fn removed_direct_peer_cannot_reroute_an_unsent_draft_to_the_channel() {
+    let mut app = app();
+    app.peer = Some(PEER);
+    app.insert("Private draft");
+    app.update(Update {
+        catalog: Some(Catalog {
+            device: Err(invalid("Unavailable")),
+            channels: Ok(vec![ChannelSummary {
+                id: CHANNEL,
+                peers: Vec::new(),
+            }]),
+        }),
+        view: None,
+        delivery: None,
+    });
+    assert_eq!(app.conversation(), Some((CHANNEL, None)));
+    assert!(app.draft.is_empty());
+    assert!(app.submit().unwrap().is_none());
+}
+
+#[test]
 fn enrollment_is_allowlisted_and_pause_requires_confirmation() {
     assert!(enrollment_args(&["recover", "test"]).is_err());
     assert!(enrollment_args(&["accept", "missing"]).is_err());
@@ -246,6 +267,7 @@ fn click(app: &mut App, target: impl Fn(Hit) -> bool) -> InputOutcome {
 #[test]
 fn numbers_switch_panes_and_remain_text_in_the_composer() {
     let mut app = app();
+    app.set_focus(Focus::Messages);
     for (digit, focus) in ('1'..='5').zip(Focus::PANES) {
         key(
             &mut app,
@@ -273,8 +295,10 @@ fn mouse_opens_visible_rows_and_sends_to_the_selected_peer() {
     });
     click(&mut app, |hit| matches!(hit, Hit::Row(Focus::Channels, 1)));
     assert_eq!(app.channel, Some([8; 32]));
-    click(&mut app, |hit| matches!(hit, Hit::Row(Focus::Peers, 1)));
+    assert!(app.focus == Focus::Compose);
+    click(&mut app, |hit| matches!(hit, Hit::Row(Focus::Peers, 0)));
     assert_eq!(app.peer, Some(PEER));
+    assert!(app.focus == Focus::Compose);
     let view = app.views.entry(([8; 32], Some(PEER))).or_default();
     view.events
         .extend((1..=20).map(|cursor| event(cursor, "message")));
@@ -309,7 +333,7 @@ fn mouse_confirmation_requires_the_confirm_button() {
     app.draft = format!(":cancel {}", hex::encode([9; 32]));
     app.submit().unwrap();
     assert!(matches!(
-        click(&mut app, |hit| matches!(hit, Hit::Tab(Focus::Peers))),
+        click(&mut app, |hit| matches!(hit, Hit::Pane(Focus::Peers))),
         InputOutcome::Nothing
     ));
     assert!(app.confirm.is_some());
@@ -347,12 +371,12 @@ fn named_worker_controls_are_direct_messages_to_the_completed_recipient() {
     app.draft = "@claude /workflow example".into();
     assert!(matches!(
         app.submit().unwrap(),
-        Some(Action::Wake { peer: PEER, .. })
+        Some(Action::Direct { peer: PEER, text, .. }) if text == "/workflow example"
     ));
 }
 
 #[test]
-fn completes_agent_names_for_tasks_and_channel_names_for_chat() {
+fn completes_agent_and_channel_names_for_chat_and_keeps_explicit_tasks() {
     let mut app = App::new();
     let channel = [2; 32];
     let other_channel = [3; 32];
@@ -373,12 +397,13 @@ fn completes_agent_names_for_tasks_and_channel_names_for_chat() {
     app.set_focus(Focus::Compose);
     app.draft = "@cl".into();
     assert!(app.complete());
-    assert_eq!(app.draft, "@claude-code ");
-    assert!(app.submit().is_err());
+    assert_eq!(app.conversation(), Some((channel, Some(peer))));
+    assert!(app.draft.is_empty());
+    assert!(app.submit().unwrap().is_none());
     app.draft.push_str("Review the test");
     assert!(
-        matches!(app.submit().unwrap(), Some(Action::Wake { peer: actual, target, text, .. })
-        if actual == peer && target == AgentRole::default().agent_id(&peer) && text == "Review the test")
+        matches!(app.submit().unwrap(), Some(Action::Direct { peer: actual, text, .. })
+        if actual == peer && text == "Review the test")
     );
     app.draft = "Hello".into();
     assert!(
@@ -393,12 +418,54 @@ fn completes_agent_names_for_tasks_and_channel_names_for_chat() {
     app.draft = "@claude-code Review the test".into();
     assert!(app.submit().is_err());
     app.peer = Some(second);
-    assert!(matches!(app.submit().unwrap(), Some(Action::Wake { peer, .. }) if peer == second));
+    assert!(matches!(app.submit().unwrap(), Some(Action::Direct { peer, .. }) if peer == second));
+    app.draft = ":task Review the test".into();
+    assert!(
+        matches!(app.submit().unwrap(), Some(Action::Wake { peer, target, text, .. })
+        if peer == second && target == AgentRole::default().agent_id(&second) && text == "Review the test")
+    );
     app.draft = "#03".into();
     assert!(app.complete());
+    assert_eq!(app.conversation(), Some((other_channel, None)));
     app.draft.push_str("Hello channel");
     assert!(
         matches!(app.submit().unwrap(), Some(Action::Post { channel: actual, text })
         if actual == other_channel && text == "Hello channel")
     );
+}
+
+#[test]
+fn composer_starts_in_channel_chat_and_clicking_a_suggestion_opens_a_dm() {
+    let mut app = app();
+    app.peer_labels
+        .insert(hex::encode(PEER), "Claude Code".into());
+    assert!(app.focus == Focus::Compose);
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw(frame, &app);
+        })
+        .unwrap();
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .windows(4)
+            .any(|cells| { cells.iter().map(|cell| cell.symbol()).collect::<String>() == "To #" })
+    );
+    app.insert("@cl");
+    click(&mut app, |hit| {
+        matches!(hit, Hit::Recipient((CHANNEL, Some(PEER))))
+    });
+    assert_eq!(app.conversation(), Some((CHANNEL, Some(PEER))));
+    assert!(app.draft.is_empty());
+    key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE),
+    );
+    assert!(matches!(
+        key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        InputOutcome::Action(Action::Direct { channel: CHANNEL, peer: PEER, text, .. }) if text == "H"
+    ));
 }

@@ -21,6 +21,7 @@ use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Position, Rect},
     style::{Modifier, Style},
+    text::Line,
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 use serde::Deserialize;
@@ -204,7 +205,7 @@ struct App {
 impl App {
     fn new() -> Self {
         Self {
-            focus: Focus::Channels,
+            focus: Focus::Compose,
             device: None,
             channels: Vec::new(),
             channel: None,
@@ -248,6 +249,13 @@ impl App {
             .unwrap_or_else(|| short(&id).to_owned())
     }
 
+    fn destination_label(&self, (channel, peer): Conversation) -> String {
+        peer.map_or_else(
+            || format!("#{}", short(&hex::encode(channel))),
+            |peer| format!("@{}", self.peer_label(&peer)),
+        )
+    }
+
     fn refresh(&mut self) -> RefreshRequest {
         let catalog = self
             .catalog_at
@@ -267,6 +275,7 @@ impl App {
 
     fn update(&mut self, update: Update) {
         if let Some(Catalog { device, channels }) = update.catalog {
+            let previous = self.conversation();
             self.device = device.ok();
             match channels {
                 Ok(channels) => {
@@ -281,7 +290,7 @@ impl App {
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                     self.channels.clear();
                     self.views.clear();
-                    if self.focus == Focus::Channels {
+                    if matches!(self.focus, Focus::Channels | Focus::Compose) {
                         self.focus = Focus::Device;
                     }
                 }
@@ -296,6 +305,13 @@ impl App {
                 self.peer = None;
             } else if self.peer.is_some_and(|peer| !self.peers().contains(&peer)) {
                 self.peer = None;
+            }
+            if previous.is_some() && previous != self.conversation() {
+                self.confirm = None;
+                if !self.draft.is_empty() {
+                    self.draft.clear();
+                    self.notice = "The previous destination is unavailable. Draft cleared.".into();
+                }
             }
         }
         if let Some(ViewUpdate {
@@ -365,11 +381,16 @@ impl App {
             }
             Focus::Peers => {
                 let peers = self.peers();
-                let selected = peers
-                    .iter()
-                    .position(|peer| Some(*peer) == self.peer)
-                    .map_or(0, |index| index + 1);
-                self.select(Focus::Peers, shift(selected, peers.len() + 1, offset));
+                let selected = peers.iter().position(|peer| Some(*peer) == self.peer);
+                let first = if backwards {
+                    peers.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                self.select(
+                    Focus::Peers,
+                    selected.map_or(first, |index| shift(index, peers.len(), offset)),
+                );
             }
             Focus::Messages if !self.detail => {
                 if let Some(view) = self.conversation().and_then(|key| self.views.get_mut(&key)) {
@@ -384,6 +405,9 @@ impl App {
     }
 
     fn select(&mut self, pane: Focus, index: usize) {
+        if self.pending {
+            return;
+        }
         match pane {
             Focus::Channels => {
                 if let Some(entry) = self.channels.get(index) {
@@ -392,15 +416,21 @@ impl App {
                 }
             }
             Focus::Peers => {
-                self.peer = index
-                    .checked_sub(1)
-                    .and_then(|index| self.peers().get(index))
-                    .copied();
+                self.peer = self.peers().get(index).copied();
             }
             _ => return,
         }
         self.detail = false;
         self.catalog_at = None;
+    }
+
+    fn open_conversation(&mut self, (channel, peer): Conversation) {
+        if !self.pending {
+            self.channel = Some(channel);
+            self.peer = peer;
+            self.catalog_at = None;
+            self.set_focus(Focus::Compose);
+        }
     }
 
     fn set_focus(&mut self, focus: Focus) {
@@ -485,24 +515,53 @@ impl App {
         channels.chain(peers).collect()
     }
 
-    fn suggestions(&self) -> Vec<String> {
+    fn suggestions(&self) -> Vec<(String, Conversation)> {
         let input = self.draft.trim_start();
         if !input.starts_with(['@', '#']) || input.contains(char::is_whitespace) {
             return Vec::new();
         }
         self.recipient_shortcuts()
             .into_iter()
-            .map(|(name, _, _)| name)
-            .filter(|name| name.starts_with(input))
+            .filter(|(name, _, _)| {
+                name.starts_with(input) && !matches!(name.as_str(), "@reviewer" | "@architect")
+            })
+            .map(|(name, channel, peer)| (name, (channel, peer)))
             .collect()
+    }
+
+    fn recipient(&self, prefix: &str) -> io::Result<Option<Conversation>> {
+        if matches!(prefix, "@reviewer" | "@architect") || !prefix.starts_with(['@', '#']) {
+            return Ok(None);
+        }
+        let shortcuts = self.recipient_shortcuts();
+        let mut matches = shortcuts
+            .into_iter()
+            .filter(|(name, _, _)| name == prefix)
+            .map(|(_, channel, peer)| (channel, peer));
+        let Some(first) = matches.next() else {
+            return Ok(None);
+        };
+        let Some(second) = matches.next() else {
+            return Ok(Some(first));
+        };
+        [first, second]
+            .into_iter()
+            .chain(matches)
+            .find(|&destination| Some(destination) == self.conversation())
+            .map(Some)
+            .ok_or_else(|| invalid("Choose the destination from the conversation list."))
     }
 
     fn complete(&mut self) -> bool {
         if self.pending || self.focus != Focus::Compose {
             return false;
         }
-        if let Some(value) = self.suggestions().into_iter().next() {
-            self.draft = format!("{value} ");
+        if let Some((name, _)) = self.suggestions().first() {
+            match self.recipient(name) {
+                Ok(Some(destination)) => self.complete_recipient(destination),
+                Ok(None) => {}
+                Err(error) => self.notice = error.to_string(),
+            }
             return true;
         }
         let Some(value) = self.draft.strip_prefix(":repo ") else {
@@ -550,6 +609,14 @@ impl App {
         true
     }
 
+    fn complete_recipient(&mut self, destination: Conversation) {
+        if !self.pending {
+            self.open_conversation(destination);
+            self.draft.clear();
+            self.notice.clear();
+        }
+    }
+
     fn choose_repo(&mut self) {
         if self.draft.is_empty() {
             self.set_focus(Focus::Compose);
@@ -577,6 +644,14 @@ impl App {
                     .transpose()?,
             )));
         }
+        if let Some(task) = input.strip_prefix(":task ") {
+            return self.task(task, AgentRole::default()).map(Some);
+        }
+        if input == ":task" {
+            return Err(invalid(
+                "Enter :task followed by a task for the selected agent.",
+            ));
+        }
         if let Some(command) = input.strip_prefix(':') {
             return self.command(command.to_owned().as_str());
         }
@@ -585,60 +660,14 @@ impl App {
             .ok_or_else(|| invalid("Select a signed channel first."))?;
         let (prefix, body) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
         let mut text = input;
-        let mut named_task = false;
-        let shortcuts = self.recipient_shortcuts();
-        let mut matches = shortcuts
-            .iter()
-            .filter(|(name, _, _)| name == prefix && !matches!(prefix, "@reviewer" | "@architect"));
-        if let Some(first) = matches.next() {
-            let (_, destination, direct) = if matches.next().is_some() {
-                shortcuts
-                    .iter()
-                    .find(|(name, destination, direct)| {
-                        name == prefix && *destination == channel && *direct == peer
-                    })
-                    .ok_or_else(|| {
-                        invalid("Select the destination in the sidebar to resolve this name.")
-                    })?
-            } else {
-                first
-            };
-            (channel, peer, text) = (*destination, *direct, body.trim_start());
+        if let Some(destination) = self.recipient(prefix)? {
+            (channel, peer, text) = (destination.0, destination.1, body.trim_start());
             if text.is_empty() {
-                return Err(invalid("Enter a message after its destination."));
+                self.complete_recipient(destination);
+                return Ok(None);
             }
-            named_task = direct.is_some()
-                && !text
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(crate::ongoing::is_worker_command);
-            self.channel = Some(channel);
-            self.peer = peer;
-        }
-        let route = peer
-            .and_then(|peer| self.routes.get(&peer).cloned())
-            .unwrap_or_else(|| "-".into());
-        let legacy = legacy_mention(text);
-        if named_task || legacy.is_some() {
-            let peer = peer.ok_or_else(|| invalid("Select an agent before sending a task."))?;
-            let (role, task) = legacy.unwrap_or_else(|| (AgentRole::default(), text));
-            if task.is_empty() {
-                return Err(invalid("Enter a task for the agent."));
-            }
-            let task = self
-                .projects
-                .get(&channel)
-                .map_or_else(|| task.to_owned(), |project| project.instruction(task));
-            if task.len() > node::WAKE_LIMIT {
-                return Err(invalid("Enter a shorter task."));
-            }
-            return Ok(Some(Action::Wake {
-                channel,
-                peer,
-                route,
-                target: role.agent_id(&peer),
-                text: task,
-            }));
+        } else if let Some((role, task)) = legacy_mention(text) {
+            return self.task(task, role).map(Some);
         }
         let text = if text == input {
             self.draft.as_str()
@@ -648,15 +677,48 @@ impl App {
         let text = text
             .strip_prefix("@@")
             .map_or_else(|| text.to_owned(), |text| format!("@{text}"));
+        self.open_conversation((channel, peer));
         Ok(Some(match peer {
             Some(peer) => Action::Direct {
                 channel,
                 peer,
-                route,
+                route: self.route(peer),
                 text,
             },
             None => Action::Post { channel, text },
         }))
+    }
+
+    fn route(&self, peer: Id) -> String {
+        self.routes
+            .get(&peer)
+            .cloned()
+            .unwrap_or_else(|| "-".into())
+    }
+
+    fn task(&self, task: &str, role: AgentRole) -> io::Result<Action> {
+        let Some((channel, Some(peer))) = self.conversation() else {
+            return Err(invalid(
+                "Select a direct conversation before sending a task.",
+            ));
+        };
+        if task.is_empty() {
+            return Err(invalid("Enter a task for the agent."));
+        }
+        let text = self
+            .projects
+            .get(&channel)
+            .map_or_else(|| task.to_owned(), |project| project.instruction(task));
+        if text.len() > node::WAKE_LIMIT {
+            return Err(invalid("Enter a shorter task."));
+        }
+        Ok(Action::Wake {
+            channel,
+            peer,
+            route: self.route(peer),
+            target: role.agent_id(&peer),
+            text,
+        })
     }
 
     fn command(&mut self, command: &str) -> io::Result<Option<Action>> {
@@ -715,7 +777,7 @@ impl App {
                 self.confirm = Some(self.remote_cancel(args.first().copied())?);
             }
             ["enroll", args @ ..] => return Ok(Some(Action::Enroll(enrollment_args(args)?))),
-            _ => return Err(invalid("Commands available in Device (4).")),
+            _ => return Err(invalid("Open Device for available commands.")),
         }
         self.draft.clear();
         Ok(None)
@@ -755,11 +817,7 @@ impl App {
         Ok(Action::CancelWake {
             channel,
             peer,
-            route: self
-                .routes
-                .get(&peer)
-                .cloned()
-                .unwrap_or_else(|| "-".into()),
+            route: self.route(peer),
             wake: id(&event.message.message)?,
         })
     }
@@ -1115,6 +1173,9 @@ fn key(app: &mut App, event: KeyEvent) -> InputOutcome {
             app.detail = !app.detail;
             app.scroll = 0;
         }
+        KeyCode::Enter if matches!(app.focus, Focus::Channels | Focus::Peers) => {
+            app.set_focus(Focus::Compose);
+        }
         KeyCode::Enter if app.focus == Focus::Compose && event.kind == KeyEventKind::Press => {
             return submit(app);
         }
@@ -1160,6 +1221,7 @@ enum Hit {
     Pane(Focus),
     Row(Focus, usize),
     Tab(Focus),
+    Recipient(Conversation),
     Send,
     Repo,
     Confirm,
@@ -1206,9 +1268,10 @@ fn mouse(app: &mut App, hits: &HitMap, event: MouseEvent) -> InputOutcome {
                     }
                 }
                 Some(Hit::Row(focus, index)) => {
-                    app.set_focus(focus);
                     app.select(focus, index);
+                    app.set_focus(Focus::Compose);
                 }
+                Some(Hit::Recipient(destination)) => app.complete_recipient(destination),
                 Some(Hit::Send) => {
                     app.set_focus(Focus::Compose);
                     return submit(app);
@@ -1237,66 +1300,82 @@ fn mouse(app: &mut App, hits: &HitMap, event: MouseEvent) -> InputOutcome {
 
 fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
     let mut hits = HitMap::default();
-    let [header, body, status, compose, footer] = Layout::vertical([
+    let status = status_text(app);
+    let suggestions = app.suggestions();
+    let show_suggestions = app.focus == Focus::Compose && !suggestions.is_empty();
+    let [header, body, status_area, recipient_row, compose, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
-        Constraint::Length(3),
+        Constraint::Length(u16::from(!status.is_empty())),
+        Constraint::Length(u16::from(show_suggestions)),
         Constraint::Length(3),
         Constraint::Length(1),
     ])
     .areas(frame.area());
-    let device = app.device.as_ref().map_or_else(
-        || "loading identity".to_owned(),
-        |device| hex::encode(device.id),
-    );
     let mesh = if app.mesh_available {
-        "Mesh socket available"
+        "Mesh ready"
     } else {
         "Mesh offline"
     };
     let repository = app
         .channel
         .and_then(|channel| app.projects.get(&channel))
-        .map_or_else(
-            || "Repo: none".into(),
-            |project| {
-                format!(
-                    "Repo: {} @ {}",
-                    visible(
-                        &project
-                            .root
-                            .file_name()
-                            .unwrap_or(project.root.as_os_str())
-                            .to_string_lossy()
-                    ),
-                    short(&project.commit)
-                )
-            },
-        );
-    frame.render_widget(
-        Paragraph::new(format!("Howl   {}   {mesh}   {repository}", short(&device))),
-        header,
-    );
+        .map_or_else(String::new, |project| {
+            format!(
+                " · Repo {} @ {}",
+                visible(
+                    &project
+                        .root
+                        .file_name()
+                        .unwrap_or(project.root.as_os_str())
+                        .to_string_lossy()
+                ),
+                short(&project.commit)
+            )
+        });
+    frame.render_widget(Paragraph::new(format!("Howl · {mesh}{repository}")), header);
 
     if app.focus == Focus::Device {
         hits.0.push((body, Hit::Pane(Focus::Device)));
         draw_device(frame, body, app);
     } else {
-        let [channels, peers, messages] = Layout::horizontal([
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
-            Constraint::Percentage(60),
+        let [navigation, messages] = Layout::horizontal([
+            Constraint::Length((body.width / 3).clamp(14, 28)),
+            Constraint::Min(1),
         ])
         .areas(body);
-        draw_navigation(frame, app, &mut hits, channels, peers);
+        draw_navigation(frame, app, &mut hits, navigation);
         draw_messages(frame, app, &mut hits, messages);
     }
-    frame.render_widget(
-        Paragraph::new(status_text(app))
-            .block(panel("Delivery and work", false))
-            .wrap(Wrap { trim: false }),
-        status,
-    );
+    frame.render_widget(Paragraph::new(status), status_area);
+    if show_suggestions {
+        let mut row = recipient_row;
+        frame.render_widget(Paragraph::new("Tab to choose  "), row);
+        let label_width = 15.min(row.width);
+        row.x = row.x.saturating_add(label_width);
+        row.width -= label_width;
+        for (name, destination) in suggestions.iter().take(5) {
+            let label = if suggestions
+                .iter()
+                .filter(|(other, _)| other == name)
+                .count()
+                > 1
+            {
+                let id = destination.1.unwrap_or(destination.0);
+                format!("{name} ({})", short(&hex::encode(id)))
+            } else {
+                name.clone()
+            };
+            button(
+                frame,
+                &mut hits,
+                &mut row,
+                &label,
+                Hit::Recipient(*destination),
+                false,
+            );
+        }
+    }
     let [compose, controls] = Layout::horizontal([
         Constraint::Min(1),
         Constraint::Length(if app.confirm.is_some() { 20 } else { 8 }),
@@ -1318,24 +1397,45 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
     } else if app.pending {
         "Working…".into()
     } else if app.draft.is_empty() {
-        "Type a message or assign with @agent. Tab completes names.".into()
+        if app.conversation().is_some() {
+            "Type a message · Enter to send · @ or # to switch".into()
+        } else {
+            "Join a channel to start chatting".into()
+        }
     } else {
         let shown = compose.width.saturating_sub(2) as usize;
         let tail = app.draft.chars().rev().take(shown).collect::<Vec<_>>();
         tail.into_iter().rev().map(display_char).collect()
     };
+    let target = app
+        .draft
+        .split_whitespace()
+        .next()
+        .and_then(|prefix| app.recipient(prefix).ok().flatten())
+        .or_else(|| app.conversation());
+    let title = target.map_or_else(
+        || "Compose".into(),
+        |destination| format!("To {}", app.destination_label(destination)),
+    );
+    let cursor = if app.draft.is_empty() {
+        0
+    } else {
+        Line::from(composer.as_str()).width()
+    };
     hits.0.push((compose, Hit::Pane(Focus::Compose)));
     frame.render_widget(
-        Paragraph::new(composer).block(panel(
-            if app.focus == Focus::Compose {
-                "Compose · Esc to leave"
-            } else {
-                "Compose"
-            },
-            app.focus == Focus::Compose,
-        )),
+        Paragraph::new(composer).block(panel(&title, app.focus == Focus::Compose)),
         compose,
     );
+    if app.focus == Focus::Compose
+        && !app.pending
+        && app.confirm.is_none()
+        && compose.width > 2
+        && compose.height > 2
+    {
+        let column = cursor.min(compose.width as usize - 3);
+        frame.set_cursor_position((compose.x + 1 + column as u16, compose.y + 1));
+    }
     let mut controls = Rect::new(
         controls.x,
         controls.y.saturating_add(1),
@@ -1363,17 +1463,7 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
         button(frame, &mut hits, &mut controls, "[Send]", Hit::Send, true);
     }
     let mut footer = footer;
-    button(frame, &mut hits, &mut footer, "[Repo]", Hit::Repo, false);
-    for (label, focus) in [
-        "1 Channels",
-        "2 Direct",
-        "3 Messages",
-        "4 Device",
-        "5 Compose",
-    ]
-    .into_iter()
-    .zip(Focus::PANES)
-    {
+    for (label, focus) in [("Chat", Focus::Compose), ("Device", Focus::Device)] {
         button(
             frame,
             &mut hits,
@@ -1383,27 +1473,12 @@ fn draw(frame: &mut Frame<'_>, app: &App) -> HitMap {
             app.focus == focus,
         );
     }
-    let suggestions = app.suggestions();
-    if app.focus == Focus::Compose && !suggestions.is_empty() {
-        frame.render_widget(
-            Paragraph::new(format!(
-                "Tab  {}",
-                suggestions
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("  ")
-            )),
-            footer,
-        );
-        return hits;
-    }
+    button(frame, &mut hits, &mut footer, "Repo", Hit::Repo, false);
     button(
         frame,
         &mut hits,
         &mut footer,
-        "r Refresh",
+        "Refresh",
         Hit::Refresh,
         false,
     );
@@ -1426,7 +1501,7 @@ fn button(
     hit: Hit,
     active: bool,
 ) {
-    let width = label.len() as u16;
+    let width = Line::from(label).width() as u16;
     if width > row.width || row.height == 0 {
         return;
     }
@@ -1452,13 +1527,17 @@ fn panel(title: &str, focused: bool) -> Block<'_> {
     Block::bordered().title(title).border_style(style)
 }
 
-fn draw_navigation(
-    frame: &mut Frame<'_>,
-    app: &App,
-    hits: &mut HitMap,
-    channels: Rect,
-    peers: Rect,
-) {
+fn draw_navigation(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, navigation: Rect) {
+    let channel_height = app
+        .channels
+        .len()
+        .saturating_add(2)
+        .min(navigation.height as usize / 2);
+    let [channels, peers] = Layout::vertical([
+        Constraint::Length((channel_height as u16).max(3)),
+        Constraint::Min(3),
+    ])
+    .areas(navigation);
     let channel_selection = app
         .channels
         .iter()
@@ -1466,7 +1545,7 @@ fn draw_navigation(
     let channel_list = app
         .channels
         .iter()
-        .map(|entry| ListItem::new(short(&hex::encode(entry.id)).to_owned()));
+        .map(|entry| ListItem::new(app.destination_label((entry.id, None))));
     draw_list(
         frame,
         hits,
@@ -1476,24 +1555,19 @@ fn draw_navigation(
         channel_list,
         channel_selection,
     );
-    let selected = app
+    let selected = app.peers().iter().position(|peer| Some(*peer) == app.peer);
+    let peers_list = app
         .peers()
         .iter()
-        .position(|peer| Some(*peer) == app.peer)
-        .map_or(0, |index| index + 1);
-    let peers_list = std::iter::once(ListItem::new("Whole channel")).chain(
-        app.peers()
-            .iter()
-            .map(|peer| ListItem::new(app.peer_label(peer))),
-    );
+        .map(|peer| ListItem::new(format!("@{}", app.peer_label(peer))));
     draw_list(
         frame,
         hits,
         Focus::Peers,
         peers,
-        panel("Direct peers", app.focus == Focus::Peers),
+        panel("Direct messages", app.focus == Focus::Peers),
         peers_list,
-        Some(selected),
+        selected,
     );
 }
 
@@ -1561,18 +1635,23 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
     }
     let items = view.events.iter().map(|event| {
         let message = &event.message;
-        let sender = message.integration.as_deref().unwrap_or(&message.sender);
-        let role = message.role.unwrap_or(if message.integration.is_some() {
-            "integration"
+        let sender = if let Some(integration) = &message.integration {
+            visible(short(integration))
+        } else if let Ok(sender) = id(&message.sender) {
+            if app.device.as_ref().is_some_and(|local| local.id == sender) {
+                "You".into()
+            } else {
+                app.peer_label(&sender)
+            }
         } else {
-            "human"
-        });
+            visible(short(&message.sender))
+        };
         let thread = message
             .in_reply_to
             .as_ref()
             .map_or_else(String::new, |id| format!(" ↳{}", short(id)));
         let text: String = message.text.chars().take(320).map(display_char).collect();
-        ListItem::new(format!("{role} {}{thread}  {text}", short(sender)))
+        ListItem::new(format!("{sender}{thread}  {text}"))
     });
     draw_list(
         frame,
@@ -1590,6 +1669,9 @@ fn status_text(app: &App) -> String {
         return visible(&app.notice);
     };
     let mut details = Vec::new();
+    if !app.notice.is_empty() {
+        details.push(visible(&app.notice));
+    }
     let workflow = view.workflows.iter().find(|work| {
         app.peer.is_none_or(|peer| {
             id(&work.target).is_ok_and(|target| AgentRole::matches_agent_id(&peer, &target))
@@ -1626,9 +1708,6 @@ fn status_text(app: &App) -> String {
     } else if view.more {
         details.push("Replaying events".into());
     }
-    if !app.notice.is_empty() {
-        details.push(visible(&app.notice));
-    }
     details.join(" · ")
 }
 
@@ -1649,9 +1728,12 @@ fn draw_device(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     lines.extend([
         String::new(),
-        "Enter commands in Compose (5)".into(),
+        "Enter commands in Chat. Tab moves focus, and 1–5 select panes outside the composer."
+            .into(),
         ":connect LISTEN [RELAY]   :disconnect   :refresh   :device".into(),
         ":route ADDRESS  (with a direct peer selected)".into(),
+        ":repo PATH  (select a repository for the channel)".into(),
+        ":task TEXT  (send a signed task to the selected agent)".into(),
         ":cancel [ROOT]  (pause a signed local workflow)".into(),
         ":cancel-wake [MESSAGE]  (cancel an outgoing wake in the direct conversation)".into(),
         ":enroll authority".into(),
