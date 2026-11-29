@@ -45,6 +45,14 @@ howl mcp serve "$HOWL_STATE" grants.json
 
 Configure the MCP client to use the Streamable HTTP endpoint and set `Authorization: Bearer <token>` through its credential configuration. The gateway advertises its protected resource metadata in the authentication challenge. Serve both `/mcp` and `/.well-known/oauth-protected-resource/mcp` through the same public origin.
 
+On macOS, install the gateway as a login service so it starts when you sign in and restarts if it exits. With the enrolled mesh running, use the same loopback port as your Tailscale Serve route.
+
+```sh
+python3 deploy/macos/install-mcp.py "$(command -v howl)" "$HOWL_STATE" grants.json --port 8470
+```
+
+Check startup in `~/Library/Logs/Howl/mcp-8470.log`. For a trial, check that the protected-resource URL returns HTTP 200 over Tailscale, then connect the MCP client and list tools using its configured credential. To stop the login service and remove it from future logins, use `launchctl bootout "gui/$(id -u)/local.howl.mcp.8470"` and remove `~/Library/LaunchAgents/local.howl.mcp.8470.plist`.
+
 | Permission | What the integration can do |
 | --- | --- |
 | `read` | Discover authorized channels and agents, read channel messages and events, fetch run state and results owned by the integration |
