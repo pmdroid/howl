@@ -37,6 +37,31 @@ const MESSAGES: &str = "
     WHERE substr(i.stream, 1, 32) = ?1 AND i.body IS NOT NULL";
 
 impl DeliveryStore {
+    pub(crate) fn public_channel_messages(
+        &self,
+        channel: Id,
+        epoch: u64,
+        omit: Option<Id>,
+    ) -> Result<Vec<ChannelMessage>> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {MESSAGE_FIELDS} {MESSAGES}
+             AND i.epoch = ?2 AND (?3 IS NULL OR i.message <> ?3)
+             AND i.kind IN (1, 3) AND e.cursor IS NOT NULL AND e.recipient IS NULL
+             ORDER BY i.id DESC LIMIT 24"
+        ))?;
+        Ok(statement
+            .query_map(params![channel, epoch.to_be_bytes(), omit], read)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub(crate) fn human_wake(&self, cursor: i64) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM integration_events WHERE cursor = ?1)",
+            [cursor],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn observer_history(
         &self,
         claim: &WakeClaim,

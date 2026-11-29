@@ -7,7 +7,7 @@ mod work;
 pub(crate) use work::WorkTools;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,12 +34,12 @@ use crate::{
     managed_acp::{Harness, ManagedSession},
     node,
     observer::{ObserverProvider, Snapshot},
+    peer_names,
 };
 
 const TICK: Duration = Duration::from_secs(1);
 const TURN_LIMIT: Duration = Duration::from_secs(120);
 const REPLY_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
-const NO_CHANNEL_REPLY: &str = "HOWL_NO_REPLY";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,6 +170,18 @@ impl Conversation {
 
     fn route(&self) -> &str {
         self.route.as_deref().unwrap_or("-")
+    }
+
+    fn channel_names(&self, state: &Path) -> BTreeMap<String, String> {
+        let mut names = peer_names::load(state);
+        for peer in &self.peers {
+            if let Some(name) = &peer.name {
+                names
+                    .entry(hex::encode(peer.id))
+                    .or_insert_with(|| name.clone());
+            }
+        }
+        names
     }
 
     fn schedules(&self) -> Vec<OngoingSchedule> {
@@ -465,10 +477,7 @@ where
                     .map(|(name, id)| SharedThread {
                         name,
                         id,
-                        channel_mentions: !conversation
-                            .channel_replies
-                            .as_ref()
-                            .is_some_and(|rules| rules.broadcast),
+                        channel_mentions: conversation.channel_replies.is_none(),
                     }),
                 now,
             )
@@ -517,15 +526,11 @@ where
             if !reusable || result.is_err() {
                 close(&mut current).await;
             }
-            let broadcast = input.source == OngoingSource::BroadcastMessage;
             let (text, success) = match result {
-                Ok(text) if broadcast && text.trim() == NO_CHANNEL_REPLY => (String::new(), true),
                 Ok(text) => (text, true),
                 Err(error) => {
                     eprintln!("Howl conversation failed. {error}");
-                    let message = if broadcast {
-                        String::new()
-                    } else if error.kind() == io::ErrorKind::InvalidInput
+                    let message = if error.kind() == io::ErrorKind::InvalidInput
                         && error.to_string().starts_with("Howl context: ")
                     {
                         error.to_string()

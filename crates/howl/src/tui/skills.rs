@@ -8,10 +8,10 @@ use std::{
 use howl_envelope::Id;
 use rustix::fs::{Mode, OFlags, open, openat};
 
-use crate::project::Project;
-
-const ATTACHMENTS: &str = "\n\n---\n\nAttached skill instructions\n\n";
-const HEADING: &str = "### $";
+use crate::{
+    interaction::{SKILL_ATTACHMENTS, SKILL_HEADING},
+    project::Project,
+};
 
 #[derive(Default)]
 pub(super) struct Skills(BTreeMap<String, PathBuf>);
@@ -92,9 +92,9 @@ fn attach_from(
             continue;
         };
         if appendix.is_empty() {
-            appendix.push_str(ATTACHMENTS);
+            appendix.push_str(SKILL_ATTACHMENTS);
         }
-        appendix.push_str(&format!("{HEADING}{name}\n\n"));
+        appendix.push_str(&format!("{SKILL_HEADING}{name}\n\n"));
         let remaining = limit.saturating_sub(text.len() + appendix.len() + 2);
         let instructions = read_skill(file, remaining)
             .map_err(|error| io::Error::new(error.kind(), format!("Skill ${name}: {error}")))?;
@@ -150,21 +150,6 @@ fn read_skill(path: &Path, limit: usize) -> io::Result<String> {
     Ok(text)
 }
 
-pub(super) fn preview(text: &str) -> &str {
-    let Some((message, appendix)) = text.split_once(ATTACHMENTS) else {
-        return text;
-    };
-    let name = appendix
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix(HEADING));
-    if mentions(message).any(|mention| Some(mention) == name) {
-        message
-    } else {
-        text
-    }
-}
-
 fn mentions(text: &str) -> impl Iterator<Item = &str> {
     text.split_whitespace()
         .filter_map(|token| token.strip_prefix('$'))
@@ -209,7 +194,7 @@ mod tests {
         let home = Skills::load(home.path(), true);
         let project = Skills::project(project.path());
         let sent = attach_from(&project, &home, draft.into(), 4096).unwrap();
-        assert_eq!(preview(&sent), draft);
+        assert_eq!(crate::interaction::chat_without_skills(&sent), draft);
         assert_eq!(sent.matches("Project instructions").count(), 1);
         assert!(sent.contains("Release instructions"));
         assert!(!sent.contains("Personal instructions"));

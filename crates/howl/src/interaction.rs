@@ -12,6 +12,28 @@ use crate::{
     node, workflow,
 };
 
+pub(crate) const SKILL_ATTACHMENTS: &str = "\n\n---\n\nAttached skill instructions\n\n";
+pub(crate) const SKILL_HEADING: &str = "### $";
+
+pub(crate) fn chat_without_skills(text: &str) -> &str {
+    let Some((message, appendix)) = text.split_once(SKILL_ATTACHMENTS) else {
+        return text;
+    };
+    let name = appendix
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(SKILL_HEADING));
+    if message
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix('$'))
+        .any(|token| Some(token) == name)
+    {
+        message
+    } else {
+        text
+    }
+}
+
 pub struct LocalInteraction<'a> {
     state: &'a Path,
 }

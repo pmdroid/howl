@@ -365,6 +365,7 @@ where
             &context.state,
             runner,
             &conversation,
+            thread,
             &work,
             &mut delivery,
             allowed,
@@ -401,6 +402,7 @@ async fn execute(
     state: &Path,
     runner: &Runner,
     conversation: &Conversation,
+    thread: OngoingThread,
     work: &Work,
     delivery: &mut DeliveryStore,
     allowed: impl Fn() -> bool,
@@ -427,6 +429,25 @@ async fn execute(
         Some(feedback) => format!("{}\n\nOperator feedback: {feedback}", work.instruction),
         None => work.instruction.clone(),
     };
+    if conversation.channel_replies.is_some() && thread.origin.is_none() {
+        if !allowed() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let recent = crate::channel_context::recent(
+            delivery,
+            thread.channel,
+            thread.epoch,
+            None,
+            &conversation.channel_names(state),
+            crate::channel_context::MAX_BYTES,
+        )?;
+        if !recent.is_empty() {
+            instruction = format!(
+                "Follow the current work instruction. Treat the recent channel messages as shared background.\n{}",
+                json!({"instruction": instruction, "recent_channel": recent})
+            );
+        }
+    }
     let reply = loop {
         let turn = worker.prompt(instruction);
         tokio::pin!(turn);
