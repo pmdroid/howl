@@ -39,7 +39,15 @@ jobs:
       - name: Verify the Cloudflare control plane
         if: runner.os == 'Linux'
         working-directory: deploy/cloudflare-prototype
-        run: npm ci && npm run check
+        env:
+          HOWL_TEST_POSTGRES_URL: postgres://postgres:howl-test-only@127.0.0.1:5432/howl_test
+        run: |
+          npm ci
+          docker run --detach --rm --name howl-control-postgres --publish 127.0.0.1:5432:5432 \
+            --env POSTGRES_PASSWORD=howl-test-only --env POSTGRES_DB=howl_test postgres:17-alpine
+          trap 'docker stop howl-control-postgres' EXIT
+          timeout 30 sh -c 'until docker exec howl-control-postgres pg_isready -h 127.0.0.1 -U postgres -d howl_test; do sleep 1; done'
+          npm run check
       - name: Install Rust toolchain
         run: rustup show
       - name: Check formatting
