@@ -1,7 +1,7 @@
 use std::io;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{DeliveryStore, Device, Error, Frame, Id, Result};
@@ -36,9 +36,18 @@ pub(crate) struct Input {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Source {
     DirectMessage,
+    ChannelMessage,
     Schedule,
     WorkResult,
     PeerReply,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChannelReplies {
+    pub mention: String,
+    #[serde(default)]
+    pub default: bool,
 }
 
 #[derive(Clone)]
@@ -60,6 +69,7 @@ pub(crate) struct Publication {
     pub id: i64,
     pub source: Id,
     pub result: String,
+    pub in_channel: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -265,6 +275,54 @@ impl DeliveryStore {
         Ok(())
     }
 
+    pub(crate) fn next_channel_turn(
+        &mut self,
+        thread: Thread,
+        rules: &ChannelReplies,
+    ) -> Result<Option<Input>> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prefix = format!(":ask @{} ", rules.mention);
+        let message = tx.query_row(
+            "SELECT i.id, i.message, trim(i.body) FROM inbox i
+             JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 0 AND e.recipient IS NULL
+             LEFT JOIN integration_events g ON g.cursor = i.id
+             WHERE substr(i.stream, 1, 32) = ?1 AND substr(i.stream, 33, 64) = ?2
+               AND i.epoch = ?3 AND i.kind = 1 AND g.actor IS NULL
+               AND i.id > (SELECT cursor FROM ongoing_threads WHERE scope = ?4)
+               AND ((substr(trim(i.body), 1, length(?5)) = ?5 AND length(trim(i.body)) > length(?5))
+                    OR (?6 AND substr(ltrim(i.body, char(9) || char(10) || char(13) || ' '), 1, 1) NOT IN ('', '@', ':', '/')))
+             ORDER BY i.id LIMIT 1",
+            params![thread.channel, thread.peer.encode(), thread.epoch.to_be_bytes(), thread.scope, prefix, rules.default],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Id>(1)?, row.get::<_, String>(2)?)),
+        ).optional()?;
+        let Some((cursor, source, body)) = message else {
+            return Ok(None);
+        };
+        let text = body.strip_prefix(&prefix).unwrap_or(&body).to_owned();
+        tx.execute(
+            "UPDATE ongoing_threads SET cursor = ?2 WHERE scope = ?1",
+            params![thread.scope, cursor],
+        )?;
+        tx.execute(
+            "INSERT INTO ongoing_turns (scope, source, scheduled, input) VALUES (?1, ?2, 0, ?3)",
+            params![thread.scope, source, text],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO ongoing_channel_turns VALUES (?1)", [id])?;
+        tx.commit()?;
+        Ok(Some(Input {
+            github_pull_requests: None,
+            id,
+            shared: None,
+            sender: thread.peer.device,
+            source: Source::ChannelMessage,
+            text,
+            reply_activity: None,
+        }))
+    }
+
     pub(crate) fn ongoing_history(
         &self,
         scope: Id,
@@ -346,9 +404,9 @@ impl DeliveryStore {
 
     pub(crate) fn pending_ongoing(&self, scope: Id) -> Result<Option<Publication>> {
         Ok(self.connection.query_row(
-            "SELECT t.id, coalesce(p.source,t.source), t.result FROM ongoing_turns t LEFT JOIN ongoing_turn_context c ON c.turn=t.id LEFT JOIN ongoing_turns p ON p.id=c.parent WHERE t.scope = ?1 AND t.sent IS NULL AND t.result IS NOT NULL ORDER BY t.id LIMIT 1",
+            "SELECT t.id, coalesce(p.source,t.source), t.result, EXISTS(SELECT 1 FROM ongoing_channel_turns WHERE turn=t.id) FROM ongoing_turns t LEFT JOIN ongoing_turn_context c ON c.turn=t.id LEFT JOIN ongoing_turns p ON p.id=c.parent WHERE t.scope = ?1 AND t.sent IS NULL AND t.result IS NOT NULL ORDER BY t.id LIMIT 1",
             [scope],
-            |row| Ok(Publication { id: row.get(0)?, source: row.get(1)?, result: row.get(2)? }),
+            |row| Ok(Publication { id: row.get(0)?, source: row.get(1)?, result: row.get(2)?, in_channel: row.get(3)? }),
         ).optional()?)
     }
 
@@ -581,20 +639,22 @@ impl DeliveryStore {
 pub(super) fn publication(
     tx: &Connection,
     frame: Frame,
-    recipient: Device,
+    direct: Option<Device>,
     id: i64,
     reply: howl_envelope::AgentReply<&str>,
 ) -> Result<Option<Id>> {
     tx.query_row(
         "SELECT t.sent FROM ongoing_turns t JOIN ongoing_threads s ON s.scope = t.scope LEFT JOIN ongoing_turn_context c ON c.turn=t.id LEFT JOIN ongoing_turns p ON p.id=c.parent
          WHERE t.id = ?1 AND coalesce(p.source,t.source) = ?2 AND t.result = ?3
-           AND s.channel = ?4 AND s.peer = ?5 AND s.epoch = ?6",
+           AND s.channel = ?4 AND s.epoch = ?6
+           AND ((?5 IS NULL) = EXISTS (SELECT 1 FROM ongoing_channel_turns WHERE turn = t.id))
+           AND (?5 IS NULL OR s.peer = ?5)",
         params![
             id,
             reply.in_reply_to,
             reply.text,
             frame.stream.channel,
-            recipient.encode(),
+            direct.map(Device::encode),
             frame.epoch.to_be_bytes()
         ],
         |row| row.get(0),

@@ -50,6 +50,8 @@ pub enum Intent {
     IntegrationWake = 5,
     CancelWake = 6,
     ReplyActivity = 7,
+    ChannelChat = 8,
+    ChannelReply = 9,
 }
 
 impl Intent {
@@ -242,7 +244,16 @@ pub fn seal(
     signer: &SigningKey,
     recipients: &[Recipient],
 ) -> Result<Vec<u8>, Error> {
-    seal_envelope(routing, body, signer, recipients, None)
+    seal_envelope(routing, body, signer, recipients, None, false)
+}
+
+pub fn seal_channel(
+    routing: Routing,
+    body: Body<&str>,
+    signer: &SigningKey,
+    recipients: &[Recipient],
+) -> Result<Vec<u8>, Error> {
+    seal_envelope(routing, body, signer, recipients, None, true)
 }
 
 pub fn seal_integration(
@@ -252,7 +263,7 @@ pub fn seal_integration(
     recipients: &[Recipient],
     integration: Id,
 ) -> Result<Vec<u8>, Error> {
-    seal_envelope(routing, body, signer, recipients, Some(integration))
+    seal_envelope(routing, body, signer, recipients, Some(integration), false)
 }
 
 fn seal_envelope(
@@ -261,12 +272,15 @@ fn seal_envelope(
     signer: &SigningKey,
     recipients: &[Recipient],
     integration: Option<Id>,
+    channel_post: bool,
 ) -> Result<Vec<u8>, Error> {
-    let intent = match (body.intent(), integration.is_some()) {
-        (Intent::Chat, true) => Intent::IntegrationChat,
-        (Intent::Wake, true) => Intent::IntegrationWake,
-        (_, true) => return Err(Error::Unauthorized),
-        (intent, false) => intent,
+    let intent = match (body.intent(), integration.is_some(), channel_post) {
+        (Intent::Chat, true, false) => Intent::IntegrationChat,
+        (Intent::Wake, true, false) => Intent::IntegrationWake,
+        (Intent::Chat, false, true) => Intent::ChannelChat,
+        (Intent::AgentReply, false, true) => Intent::ChannelReply,
+        (intent, false, false) => intent,
+        _ => return Err(Error::Unauthorized),
     };
     wire::validate_routing(routing, intent)?;
     if recipients.is_empty()
@@ -353,6 +367,12 @@ pub fn inspect_unverified(frame: &[u8]) -> Result<Metadata, Error> {
 
 pub fn inspect_single_recipient_unverified(frame: &[u8]) -> Result<Option<DeviceAddress>, Error> {
     let decoded = wire::parse(frame)?;
+    if matches!(
+        decoded.metadata.intent,
+        Intent::ChannelChat | Intent::ChannelReply
+    ) {
+        return Ok(None);
+    }
     let mut recipients = decoded.recipients();
     let first = recipients.next().map(|(_, address, _)| address);
     Ok(first.filter(|_| recipients.next().is_none()))

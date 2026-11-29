@@ -36,6 +36,25 @@ fn app() -> App {
 }
 
 #[test]
+fn asking_in_a_channel_keeps_the_message_in_the_channel() {
+    let mut app = app();
+    app.peer_labels
+        .insert(hex::encode(PEER), "Claude Code".into());
+    app.draft = ":ask @claude-code can you check this?".into();
+    assert!(
+        matches!(app.submit().unwrap(), Some(Action::Post { channel: CHANNEL, text }) if text == ":ask @claude-code can you check this?")
+    );
+    assert_eq!(app.conversation(), Some((CHANNEL, None)));
+
+    app.draft = "@claude-code can you check this?".into();
+    assert!(
+        matches!(app.submit().unwrap(), Some(Action::Direct { peer: PEER, text, .. }) if text == "can you check this?")
+    );
+    app.draft = ":ask @claude-code this stays private".into();
+    assert!(app.submit().is_err());
+}
+
+#[test]
 fn reply_activity_stays_out_of_the_timeline_and_clears_when_expired() {
     let mut app = app();
     app.peer = Some(PEER);

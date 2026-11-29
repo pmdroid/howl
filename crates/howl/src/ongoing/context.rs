@@ -49,6 +49,13 @@ fn format_prompt(
     history: &[OngoingExchange],
     pulls: Option<&[github::PullRequest]>,
 ) -> String {
+    if input.source == OngoingSource::ChannelMessage {
+        let data =
+            json!({"input":input.text,"earlier_exchanges":history,"conversation_summary":summary});
+        return format!(
+            "Reply to the current message in the shared Howl channel. Earlier exchanges are previous replies in this channel conversation. Use the approved read-only repository snapshot when useful.\n{data}"
+        );
+    }
     let directive = "Continue the Howl conversation. Answer the current message separately. Earlier exchanges and the conversation summary are context. A null reply means that question is already being answered. Repository tools use the approved read-only snapshot. Use send_peer to ask an available peer and wait for a peer_reply in a later turn. Use start_work for isolated implementation and report its run ID. Share worker results with the requester.";
     let peers: Vec<_> = conversation
         .peers

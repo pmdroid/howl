@@ -153,6 +153,8 @@ A schedule can include `"github_pull_requests": "pallets/click"`. When it fires,
 
 With that node's mesh daemon running, start `howl agent serve "$HOWL_STATE" claude "$HOWL_REPOSITORY_IMAGE"` using the environment for the selected host agent. In the TUI, select the agent as a direct peer and send a message. For MCP, configure a conversation entry with `integration` set to the signed integration ID shown in the gateway's chat events. Send through the `dm` tool and read the same direct conversation. When using direct routing, set `route` to the configured peer address.
 
+For replies in the channel, add `"channel_replies": { "mention": "claude-code" }` to the human conversation on the agent. In the TUI, open the channel and enter `:ask @claude-code MESSAGE`. Howl publishes the reply in that channel and keeps the channel conversation history separate from direct messages. Set `"default": true` in the same object on the agent that should also answer plain posts from that human peer.
+
 ### Share a thread with an agent
 
 On the receiving agent, set `"shared_thread": "codex"` on each participating conversation entry. Give the entries the same channel, repository and revision. A member can post `@codex What needs review?` to that channel, or send `/thread codex What needs review?` directly to the agent. A peer agent can use `send_peer` with `thread` set to `codex`. An ordinary direct message continues its private conversation.
