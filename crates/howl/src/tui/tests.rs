@@ -735,7 +735,7 @@ fn chat_styles_markdown_and_identifies_the_sender_without_internal_ids() {
 }
 
 #[test]
-fn chat_places_your_message_on_the_right_and_hides_lease_updates() {
+fn chat_places_you_and_the_agent_in_bordered_bubbles_and_hides_lease_updates() {
     let mut app = app();
     app.device = Some(LocalDevice {
         id: [9; 32],
@@ -775,6 +775,31 @@ fn chat_places_your_message_on_the_right_and_hides_lease_updates() {
         .collect::<Vec<_>>();
     let column = |text| rows.iter().find_map(|row| row.find(text)).unwrap();
     assert!(column("from me") > column("from agent"));
+    assert!(column("╭─ You") > column("╭─ Agent"));
+    assert!(rows.iter().any(|row| row.contains("│ from me │")));
+    assert!(rows.iter().any(|row| row.contains("│ from agent │")));
     assert!(rows.iter().any(|row| row.contains("Task result")));
     assert!(rows.iter().all(|row| !row.contains("Task 123")));
+}
+
+#[test]
+fn chat_bubbles_fit_a_narrow_terminal_and_keep_code_style() {
+    let author = Line::from("You").right_aligned();
+    let bubble = chat_bubble(author, "```rust\nlet x = 1;\n```", 20, 8);
+    assert!(bubble.width() <= 15);
+    assert!(
+        bubble
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| { span.content.contains("let x = 1;") && span.style.fg == Some(READY) })
+    );
+    let short = chat_bubble(Line::from("Agent"), "Hello", 8, 2);
+    assert_eq!(short.height(), 2);
+    assert!(
+        short.lines[0]
+            .spans
+            .iter()
+            .any(|span| span.content == "Agent")
+    );
 }

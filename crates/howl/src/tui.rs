@@ -1881,9 +1881,15 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
             if !lines.is_empty() {
                 lines.push(Line::default());
             }
-            let alignment = chat_alignment(app, &item.message);
-            lines.push(chat_author(app, &item.message));
-            lines.extend(markdown_lines(chat_body(item)).map(|line| line.alignment(alignment)));
+            lines.extend(
+                chat_bubble(
+                    chat_author(app, &item.message),
+                    chat_body(item),
+                    block.inner(area).width.into(),
+                    usize::MAX,
+                )
+                .lines,
+            );
         }
         frame.render_widget(
             Paragraph::new(Text::from(lines))
@@ -1905,27 +1911,18 @@ fn draw_messages(frame: &mut Frame<'_>, app: &App, hits: &mut HitMap, area: Rect
         return;
     }
     let items = view.events.iter().map(|event| {
-        let message = &event.message;
-        if inner.height == 1 {
-            ListItem::new(chat_author(app, message))
+        let body = chat_body(event);
+        let body = if event.message.role.is_none() {
+            chat_without_skills(body)
         } else {
-            let body = chat_body(event);
-            let mut text = chat_text(
-                if message.role.is_none() {
-                    chat_without_skills(body)
-                } else {
-                    body
-                },
-                bubble_width(inner.width.into()),
-                (inner.height - 1).into(),
-            );
-            let alignment = chat_alignment(app, message);
-            for line in &mut text.lines {
-                line.alignment = Some(alignment);
-            }
-            text.lines.insert(0, chat_author(app, message));
-            ListItem::new(text)
-        }
+            body
+        };
+        ListItem::new(chat_bubble(
+            chat_author(app, &event.message),
+            body,
+            inner.width.into(),
+            inner.height.into(),
+        ))
     });
     draw_list(
         frame,
@@ -2008,8 +2005,65 @@ fn markdown_lines(text: &str) -> impl Iterator<Item = Line<'static>> {
     })
 }
 
-fn bubble_width(width: usize) -> usize {
-    (width.saturating_mul(3) / 4).clamp(1, 75)
+fn chat_bubble(author: Line<'static>, body: &str, width: usize, height: usize) -> Text<'static> {
+    let width = (width.saturating_mul(3) / 4).clamp(1, 79);
+    let alignment = author.alignment.unwrap_or(Alignment::Left);
+    let author_width = author.width();
+    let padding = 4;
+    let inner = width.saturating_sub(padding);
+    if height < 3 || inner <= author_width {
+        let mut text = if height < 2 {
+            Text::default()
+        } else {
+            chat_text(body, width, height - 1)
+        };
+        text.lines.insert(0, author);
+        for line in &mut text.lines {
+            line.alignment = Some(alignment);
+        }
+        return text;
+    }
+
+    let mut message = chat_text(body, inner, height - 2);
+    let content_width = message.width().max(author_width + 1).min(inner);
+    let border = Style::new().fg(if alignment == Alignment::Right {
+        ACCENT
+    } else {
+        BORDER
+    });
+    let mut title = vec![Span::styled("╭─ ", border)];
+    title.extend(author.spans.into_iter().map(|mut span| {
+        span.style = author.style.patch(span.style);
+        span
+    }));
+    title.push(Span::styled(
+        format!(" {}╮", "─".repeat(content_width - author_width - 1)),
+        border,
+    ));
+    let mut lines = vec![Line::from(title)];
+    for line in message.lines.drain(..) {
+        let used = line.width();
+        let mut spans = vec![Span::styled("│ ", border)];
+        spans.extend(line.spans.into_iter().map(|mut span| {
+            span.style = line.style.patch(span.style);
+            span
+        }));
+        spans.push(Span::styled(
+            format!("{} │", " ".repeat(content_width.saturating_sub(used))),
+            border,
+        ));
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::styled(
+        format!("╰{}╯", "─".repeat(content_width + 2)),
+        border,
+    ));
+    Text::from(
+        lines
+            .into_iter()
+            .map(|line| line.alignment(alignment))
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn chat_text(text: &str, width: usize, limit: usize) -> Text<'static> {
@@ -2039,7 +2093,12 @@ fn chat_text(text: &str, width: usize, limit: usize) -> Text<'static> {
         lines.push(Line::styled(line, style));
     }
     if clipped && let [_, .., last] = lines.as_mut_slice() {
-        *last = Line::styled("… open message", Style::new().fg(MUTED));
+        let hint = if width >= 14 {
+            "… open message"
+        } else {
+            "…"
+        };
+        *last = Line::styled(hint, Style::new().fg(MUTED));
     }
     Text::from(lines)
 }

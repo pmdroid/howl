@@ -883,7 +883,6 @@ impl Chat {
             );
             return;
         }
-        let width = bubble_width(area.width.into());
         let lines = agent
             .messages
             .iter()
@@ -895,12 +894,15 @@ impl Chat {
                 } else {
                     Alignment::Left
                 };
-                std::iter::once(Line::styled(
-                    name,
-                    Style::new().fg(color).add_modifier(Modifier::BOLD),
-                ))
-                .chain(chat_text(text, width, 1024).lines)
-                .map(move |line| line.alignment(alignment))
+                chat_bubble(
+                    Line::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
+                        .alignment(alignment),
+                    text,
+                    area.width.into(),
+                    1024,
+                )
+                .lines
+                .into_iter()
                 .chain(std::iter::once(Line::default()))
             })
             .collect::<Vec<_>>();
