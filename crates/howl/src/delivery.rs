@@ -1,4 +1,5 @@
 mod budget;
+mod channel_names;
 mod integration_runs;
 mod mailbox_outbox;
 mod messages;
@@ -12,6 +13,7 @@ pub use budget::{
     ApprovedWake, BudgetError, BudgetLimit, BudgetLimits, ConversationBudget, HumanAction,
     HumanCommand, Turn, WakeApproval, WakeOutcome, WakeTurnError,
 };
+pub(crate) use channel_names::ChannelName;
 pub(crate) use integration_runs::{
     Dispatch as IntegrationDispatch, IntegrationDelivery, IntegrationRun, IntegrationRunDetails,
     IntegrationRunState, IntegrationRunSummary, NewIntegrationRun, run_fingerprint,
@@ -664,11 +666,12 @@ impl DeliveryStore {
         {
             let recipient = (recipients.len() == 1 && (route.is_some() || integration.is_some()))
                 .then_some(recipients[0]);
-            let task_text = match &body {
-                Body::Chat(text) if recipient.is_none() => Some(*text),
+            let channel_text = match &body {
+                Body::Chat(text) if recipient.is_none() && integration.is_none() => Some(*text),
                 _ => None,
             };
-            let cursor = messages::record_outbound(&tx, row, recipient, now, body)?;
+            let name = channel_text.and_then(|text| ChannelName::decode(text, now));
+            let cursor = messages::record_outbound(&tx, row, recipient, now, body, name.is_some())?;
             if let Some(scope) = approved.and_then(|approval| approval.conversation_scope)
                 && let Some(wake_cursor) = reply_cursor
             {
@@ -680,7 +683,9 @@ impl DeliveryStore {
             }
             if let Some(integration) = integration {
                 messages::record_integration(&tx, cursor, integration.actor)?;
-            } else if let Some(text) = task_text {
+            } else if let Some(name) = name {
+                channel_names::record(&tx, frame.stream.channel, frame.epoch, &name)?;
+            } else if let Some(text) = channel_text {
                 tasks::record(&tx, cursor, frame.message, text)?;
             }
         }
@@ -1015,6 +1020,15 @@ impl DeliveryStore {
             }
         }
         if inserted {
+            let recipient = (kind != 6)
+                .then(|| messages::sole_recipient(bytes))
+                .flatten();
+            let name = if kind == 1 && recipient.is_none() && integration.is_none() {
+                ChannelName::decode(body, now)
+            } else {
+                None
+            };
+            let kind = if name.is_some() { 7 } else { kind };
             tx.execute(
                 "INSERT INTO inbox (stream, message, sequence, epoch, received, expires, digest, frame, kind, target, body)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -1025,12 +1039,18 @@ impl DeliveryStore {
             )?;
             let cursor = tx.last_insert_rowid();
             if kind != 6 {
-                messages::record_inbound_recipient(&tx, cursor, bytes, self.local)?;
+                messages::record_inbound_recipient(
+                    &tx,
+                    cursor,
+                    recipient.filter(|recipient| *recipient == self.local),
+                )?;
             }
             if let Some(integration) = integration {
                 messages::record_integration(&tx, cursor, integration)?;
             }
-            if kind == 1 {
+            if let Some(name) = name {
+                channel_names::record(&tx, frame.stream.channel, frame.epoch, &name)?;
+            } else if kind == 1 {
                 if integration.is_none() {
                     tasks::record(&tx, cursor, frame.message, body)?;
                 }

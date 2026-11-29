@@ -67,6 +67,16 @@ CREATE TABLE IF NOT EXISTS inbox (
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_message ON inbox(substr(stream, 1, 96), message);
 CREATE INDEX IF NOT EXISTS inbox_channel_events ON inbox(substr(stream, 1, 32), id)
     WHERE body IS NOT NULL AND kind IN (1, 3, 4);
+CREATE TABLE IF NOT EXISTS web_channel_reads (
+    channel BLOB PRIMARY KEY,
+    seen INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS channel_names (
+    channel BLOB PRIMARY KEY,
+    name TEXT NOT NULL,
+    revision BLOB NOT NULL,
+    epoch BLOB NOT NULL
+) STRICT;
 CREATE INDEX IF NOT EXISTS inbox_reply_activity ON inbox(substr(stream, 1, 96), expires) WHERE kind = 6;
 CREATE INDEX IF NOT EXISTS inbox_reply_activity_expiring_frame ON inbox(expires)
     WHERE kind = 6 AND frame IS NOT NULL;

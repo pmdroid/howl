@@ -45,6 +45,34 @@ const MESSAGES: &str = "
     )";
 
 impl DeliveryStore {
+    pub(crate) fn channel_unread(&self, channel: Id) -> Result<Option<u64>> {
+        let latest: Option<i64> = self.connection.query_row(
+            &format!(
+                "SELECT MAX(i.id) {MESSAGES}
+                 AND i.kind IN (1, 3) AND e.outbound = 0 AND e.recipient IS NULL
+                 AND i.id > COALESCE((SELECT seen FROM web_channel_reads WHERE channel = ?1), 0)"
+            ),
+            [channel],
+            |row| row.get(0),
+        )?;
+        Ok(latest.and_then(|id| u64::try_from(id).ok()))
+    }
+
+    pub(crate) fn read_channel(&self, channel: Id, through: u64) -> Result<()> {
+        self.connection.execute(
+            &format!(
+                "INSERT INTO web_channel_reads (channel, seen)
+                 SELECT ?1, MAX(i.id) {MESSAGES}
+                 AND i.kind IN (1, 3) AND e.outbound = 0 AND e.recipient IS NULL AND i.id <= ?2
+                 HAVING MAX(i.id) > COALESCE((SELECT seen FROM web_channel_reads WHERE channel = ?1), 0)
+                 ON CONFLICT(channel) DO UPDATE SET seen = excluded.seen
+                 WHERE excluded.seen > web_channel_reads.seen"
+            ),
+            params![channel, i64::try_from(through).unwrap_or(i64::MAX)],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn public_channel_messages(
         &self,
         channel: Id,
@@ -285,8 +313,10 @@ pub(super) fn record_outbound(
     recipient: Option<Device>,
     now: u64,
     body: Body<&str>,
+    has_channel_name: bool,
 ) -> Result<i64> {
     let (kind, target, text) = match &body {
+        Body::Chat(text) if has_channel_name => (7, None, *text),
         Body::Chat(text) => (1, None, *text),
         Body::AgentReply(reply) => (3, None, reply.text),
         Body::Wake { session, text } => (4, Some(session), *text),
@@ -339,20 +369,16 @@ pub(super) fn record_agent_reply(
 pub(super) fn record_inbound_recipient(
     connection: &Connection,
     cursor: i64,
-    bytes: &[u8],
-    local: Device,
+    recipient: Option<Device>,
 ) -> Result<()> {
-    let recipient = sole_recipient(bytes)
-        .filter(|recipient| *recipient == local)
-        .map(Device::encode);
     connection.execute(
         "INSERT INTO channel_event_addresses (cursor, outbound, recipient) VALUES (?1, 0, ?2)",
-        params![cursor, recipient],
+        params![cursor, recipient.map(Device::encode)],
     )?;
     Ok(())
 }
 
-fn sole_recipient(bytes: &[u8]) -> Option<Device> {
+pub(super) fn sole_recipient(bytes: &[u8]) -> Option<Device> {
     let address = inspect_single_recipient_unverified(bytes).ok()??;
     Some(Device {
         account: address.account,
