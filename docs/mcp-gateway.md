@@ -246,6 +246,12 @@ A worker receives the repository commit and file selection visible to the initia
 
 To let the agent contact other agents in the signed channel, add a `peers` list to its conversation. Each entry takes an `id` and optional `name` and `route`. The `send_peer` tool sends a signed DM and brings a matching peer reply back into the initiating conversation.
 
+## Chat with a local agent
+
+Run `howl tui` from your project directory. Howl finds installed ACP commands for Claude Code, Codex, Grok, and OpenCode. Choose an agent, use **Folder** to register a local checkout, and use **Model** to choose from the options reported by the agent. Folder and model preferences are saved per agent. A folder change opens a fresh conversation in that folder.
+
+The ACP process uses your local account and agent settings. Ask the agent to clone, edit, test, or open a PR using its configured tools. Approve agent tool requests in the terminal when prompted. To open your enrolled mesh chats, run `howl tui STATE_DIR`.
+
 ## Deliver events to a webhook
 
 Give the webhook worker its own protected JSON configuration. Run it with the enrolled node state and pair each endpoint with the channels and event types the receiver has consent to process. Use metadata-only delivery when a receiver only needs to acknowledge or route an event. Set `include_content` to `true` when the receiver needs message content and the participants have authorized its disclosure.
