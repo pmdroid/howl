@@ -3,7 +3,7 @@ use std::io;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{DeliveryStore, Device, Error, Id, Result};
+use super::{DeliveryStore, Device, Error, Id, OngoingThread, Result, WorkTask};
 use crate::task_threads::{Event, Status};
 
 pub(crate) struct Root {
@@ -41,6 +41,41 @@ fn decode(body: &str) -> Result<Event> {
 }
 
 impl DeliveryStore {
+    pub(crate) fn owns_task_lease(
+        &self,
+        thread: OngoingThread,
+        task: WorkTask,
+        now: u64,
+    ) -> Result<bool> {
+        let root = self.task_root(thread.channel, thread.epoch, task.task)?;
+        Ok(matches!(
+            self.task_status(&root)?,
+            Status::Claimed { holder, lease, expires_at }
+                if holder == hex::encode(self.local.device)
+                    && lease == hex::encode(task.lease) && expires_at > now
+        ))
+    }
+
+    pub(crate) fn sent_task_report(
+        &self,
+        channel: Id,
+        epoch: u64,
+        task: Id,
+        body: &str,
+    ) -> Result<Option<Id>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT i.message FROM channel_tasks t JOIN inbox i ON i.id = t.cursor
+             JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = 1
+             WHERE t.task = ?1 AND t.kind = 1 AND substr(i.stream, 1, 32) = ?2
+               AND i.epoch = ?3 AND i.body = ?4 ORDER BY t.cursor LIMIT 1",
+                params![task, channel, epoch.to_be_bytes(), body],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn task_root(&self, channel: Id, epoch: u64, task: Id) -> Result<Root> {
         let record = self.connection.query_row(
             "SELECT substr(i.stream, 33, 64), i.body FROM channel_tasks t JOIN inbox i ON i.id = t.cursor

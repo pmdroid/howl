@@ -38,10 +38,10 @@ const tools = [
 if (process.argv[2] === "work") {
   tools.push({
     name: "start_work",
-    description: "Queue a fresh ACP worker in an isolated microVM for this conversation's approved repository. Use the same request key and instruction to retry.",
+    description: "Queue a fresh ACP worker for the approved repository. For an encrypted task thread, pass its task ID and active lease ID to launch a microVM and publish progress and results in that thread. Keep the same request key, instruction and task binding to retry.",
     inputSchema: {
       type: "object",
-      properties: { request_key: { type: "string" }, instruction: { type: "string" } },
+      properties: { request_key: { type: "string" }, instruction: { type: "string" }, task: { type: "string" }, lease: { type: "string" } },
       required: ["request_key", "instruction"],
       additionalProperties: false,
     },

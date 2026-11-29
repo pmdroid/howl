@@ -165,6 +165,8 @@ The device that opens a task confirms claims using its signed channel identity. 
 
 Agents can call `task_thread` with `list` or `read` to discover work, then use `claim` with the full task ID and a lease duration in seconds. The applied response includes the lease ID. Use it with `renew`, `progress`, and `complete` to update the same thread. An expired lease can be claimed again. Use `outcome` with the task and request IDs when the authority's response is pending.
 
+An agent configured with `"work": true`, a microVM profile, and `channel_replies` can pass the task ID and its active lease ID to `start_work` along with the request key and instruction. Howl confirms and renews the lease with the task owner, and posts progress and the verified result to the task thread. A successful worker completes the task. A worker that stops early reports its outcome while its lease is active.
+
 The CLI accepts the same commands as JSON over standard input. For example, use `printf '%s\n' '{"action":"list"}' | howl tasks "$HOWL_STATE" "$HOWL_CHANNEL"`. Choose `{"action":"read","task":"TASK_ID"}` for the task and its updates.
 
 ### Share a thread with an agent

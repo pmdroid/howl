@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS ongoing_work_grants (
     revision TEXT NOT NULL,
     selection BLOB NOT NULL CHECK (length(selection) = 32)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS ongoing_work_tasks (
+    run BLOB PRIMARY KEY REFERENCES ongoing_work(id),
+    task BLOB NOT NULL CHECK(length(task) = 32),
+    lease BLOB NOT NULL CHECK(length(lease) = 32),
+    UNIQUE(task, lease)
+) STRICT;
 CREATE TABLE IF NOT EXISTS ongoing_peer_requests (
     scope BLOB NOT NULL REFERENCES ongoing_threads(scope),
     message BLOB NOT NULL,

@@ -1,6 +1,7 @@
 mod context;
 mod github;
 mod host_work;
+mod task_work;
 mod tokens;
 mod work;
 
@@ -645,13 +646,18 @@ where
             if (thread.origin.is_none() && conversation.channel_replies.is_some())
                 || (!channel_mode && (conversation.work || !conversation.peers.is_empty()))
             {
+                let work_thread = authorized(context, conversation, thread.origin)?;
+                if scoped_thread(work_thread, channel_mode).scope != thread.scope {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
                 harness = harness.with_work_tools(WorkTools::new(
                     context.state.clone(),
-                    thread,
+                    work_thread,
                     conversation,
                     &snapshot,
                     context.sending_peer.clone(),
                     channel_mode,
+                    matches!(context.work_runner, Some(work::Runner::Microvm(_))),
                 ));
             }
             *session = Some(

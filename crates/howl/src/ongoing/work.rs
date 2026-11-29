@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::*;
 use crate::{
-    delivery::{Work, WorkGrant},
+    delivery::{Work, WorkGrant, WorkTask},
     microvm::Guest,
 };
 
@@ -90,6 +90,8 @@ pub(crate) struct WorkTools {
     grant: Option<WorkGrant>,
     peers: Vec<AgentPeer>,
     task_threads: bool,
+    public_turn: bool,
+    isolated_worker: bool,
     asking_turn: AtomicI64,
     sending_peer: Arc<tokio::sync::Mutex<()>>,
 }
@@ -99,6 +101,8 @@ pub(crate) struct WorkTools {
 struct StartWork {
     request_key: String,
     instruction: String,
+    task: Option<String>,
+    lease: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -136,24 +140,24 @@ impl WorkTools {
         snapshot: &Snapshot,
         sending_peer: Arc<tokio::sync::Mutex<()>>,
         channel_mode: bool,
+        isolated_worker: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             state,
             thread,
-            grant: conversation
-                .work_policy
-                .filter(|_| !channel_mode)
-                .map(|policy| WorkGrant {
-                    policy,
-                    commit: snapshot.commit().to_owned(),
-                    selection: snapshot.selection(),
-                }),
+            grant: conversation.work_policy.map(|policy| WorkGrant {
+                policy,
+                commit: snapshot.commit().to_owned(),
+                selection: snapshot.selection(),
+            }),
             peers: if channel_mode {
                 Vec::new()
             } else {
                 conversation.peers.clone()
             },
             task_threads: conversation.channel_replies.is_some() && thread.origin.is_none(),
+            public_turn: channel_mode,
+            isolated_worker,
             asking_turn: AtomicI64::new(0),
             sending_peer,
         })
@@ -205,14 +209,42 @@ impl WorkTools {
             return Err(invalid("invalid work request key or instruction"));
         }
         let mut store = self.authorized_store()?;
-        let id = store
-            .queue_work(
+        let id = match (request.task, request.lease) {
+            (None, None) if !self.public_turn => store.queue_work(
                 self.thread.scope,
                 &request.request_key,
                 &request.instruction,
                 grant,
-            )
-            .map_err(io::Error::other)?;
+            ),
+            (Some(task), Some(lease)) if self.task_threads && self.isolated_worker => {
+                let binding = WorkTask {
+                    task: parse_id(&task)?,
+                    lease: parse_id(&lease)?,
+                };
+                if !store
+                    .owns_task_lease(self.thread, binding, node::unix_time()?)
+                    .map_err(io::Error::other)?
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "claim the task and use its current lease",
+                    ));
+                }
+                store.queue_task_work(
+                    self.thread.scope,
+                    &request.request_key,
+                    &request.instruction,
+                    grant,
+                    binding,
+                )
+            }
+            _ => {
+                return Err(invalid(
+                    "task work requires a task, its active lease, and a configured microVM worker",
+                ));
+            }
+        }
+        .map_err(io::Error::other)?;
         Ok(hex::encode(id))
     }
 
@@ -368,6 +400,22 @@ where
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
             Err(error) => return Err(error),
         };
+        for result in delivery
+            .task_work_results(thread.scope, policy)
+            .map_err(io::Error::other)?
+        {
+            let task =
+                super::task_work::TaskWorker::new(&context.state, thread, result.task, result.run);
+            if task
+                .report(result.completed, result.text, Duration::ZERO)
+                .await
+                .is_ok_and(|outcome| outcome.is_some())
+            {
+                delivery
+                    .mark_task_work_reported(result.run)
+                    .map_err(io::Error::other)?;
+            }
+        }
         let Some(work) = delivery
             .claim_work(thread.scope, policy)
             .map_err(io::Error::other)?
@@ -378,15 +426,30 @@ where
             authorized(&context, &conversation, origin)
                 .is_ok_and(|current| current.scope == thread.scope)
         };
-        let job = execute(
-            &context.state,
-            runner,
-            &conversation,
-            thread,
-            &work,
-            &mut delivery,
-            allowed,
-        );
+        let job = async {
+            let execute = execute(
+                &context.state,
+                runner,
+                &conversation,
+                thread,
+                &work,
+                &mut delivery,
+                allowed,
+            );
+            let Some(binding) = work.task else {
+                return execute.await;
+            };
+            if !matches!(runner, Runner::Microvm(_)) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let task = super::task_work::TaskWorker::new(&context.state, thread, binding, work.id);
+            let expires = task.begin().await?;
+            tokio::select! {
+                biased;
+                error = task.maintain(expires) => Err(error),
+                result = execute => result,
+            }
+        };
         let result = tokio::select! {
             _ = stopping.changed() => return Ok(()),
             result = timeout(Duration::from_secs(work.remaining), job) => result.map_err(io::Error::other).and_then(|outcome| outcome),
