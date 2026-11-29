@@ -26,25 +26,6 @@ CREATE INDEX IF NOT EXISTS ongoing_turns_by_scope ON ongoing_turns(scope, id DES
 CREATE TABLE IF NOT EXISTS ongoing_channel_turns (
     turn INTEGER PRIMARY KEY REFERENCES ongoing_turns(id)
 ) STRICT;
-CREATE TABLE IF NOT EXISTS ongoing_work (
-    id BLOB PRIMARY KEY,
-    scope BLOB NOT NULL REFERENCES ongoing_threads(scope),
-    request_key TEXT NOT NULL,
-    queued_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    instruction TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
-    cancelled INTEGER NOT NULL DEFAULT 0,
-    feedback TEXT,
-    result TEXT,
-    reported INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (scope, request_key)
-) STRICT;
-CREATE TABLE IF NOT EXISTS ongoing_work_grants (
-    run BLOB PRIMARY KEY REFERENCES ongoing_work(id),
-    policy BLOB NOT NULL CHECK (length(policy) = 32),
-    revision TEXT NOT NULL,
-    selection BLOB NOT NULL CHECK (length(selection) = 32)
-) STRICT;
 CREATE TABLE IF NOT EXISTS ongoing_peer_requests (
     scope BLOB NOT NULL REFERENCES ongoing_threads(scope),
     message BLOB NOT NULL,

@@ -1438,7 +1438,7 @@ mod integration_tests {
             .unwrap();
         }
         let private = worker
-            .next_ongoing(thread, &[], "[]", false, None, unix_time().unwrap() as i64)
+            .next_ongoing(thread, &[], None, unix_time().unwrap() as i64)
             .unwrap()
             .unwrap();
         assert_eq!(private.text, "private question");
@@ -1571,8 +1571,6 @@ mod integration_tests {
                 .next_ongoing(
                     thread,
                     &[],
-                    "[]",
-                    false,
                     Some(crate::delivery::SharedThread {
                         name: "codex",
                         id: [13; 32],
@@ -1647,7 +1645,7 @@ mod integration_tests {
         )
         .unwrap();
         let input = agent_store
-            .next_ongoing(thread, &[], "[]", false, None, now as i64)
+            .next_ongoing(thread, &[], None, now as i64)
             .unwrap()
             .unwrap();
         assert_eq!(input.reply_activity, Some(prompt_metadata.message_id));

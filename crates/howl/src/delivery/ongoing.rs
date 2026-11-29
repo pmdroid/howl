@@ -1,5 +1,3 @@
-use std::io;
-
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,7 +38,6 @@ pub(crate) enum Source {
     DirectMessage,
     ChannelMessage,
     Schedule,
-    WorkResult,
     PeerReply,
 }
 
@@ -82,14 +79,6 @@ fn channel_instruction<'a>(text: &'a str, mention: &str) -> Option<&'a str> {
             })
         })
         .then_some(text)
-}
-
-pub(crate) struct Work {
-    pub commit: String,
-    pub selection: Id,
-    pub remaining: u64,
-    pub id: Id,
-    pub instruction: String,
 }
 
 pub(crate) struct Publication {
@@ -145,18 +134,12 @@ impl DeliveryStore {
         &mut self,
         thread: Thread,
         schedules: &[Schedule],
-        work_control_from: &str,
-        forwards_work_commands: bool,
         shared_thread: Option<SharedThread<'_>>,
         now: i64,
     ) -> Result<Option<Input>> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let completed = tx.query_row(
-            "SELECT id, result FROM ongoing_work WHERE scope = ?1 AND result IS NOT NULL AND reported = 0 ORDER BY rowid LIMIT 1",
-            [thread.scope], |row| Ok((row.get::<_, Id>(0)?, row.get::<_, String>(1)?)),
-        ).optional()?;
         let peer_reply = tx.query_row(
             "SELECT p.message, i.message, i.body, parent.turn, c.shared, p.peer, original.input FROM ongoing_peer_requests p
              LEFT JOIN ongoing_peer_parents parent USING(scope,message)
@@ -194,10 +177,9 @@ impl DeliveryStore {
         let mut shared = None;
         let mut reply_activity = None;
         let mut sender = thread.origin.unwrap_or(thread.peer.device);
-        let selected = if let Some((id, result)) = completed {
-            tx.execute("UPDATE ongoing_work SET reported = 1 WHERE id = ?1", [id])?;
-            Some((id, result, Source::WorkResult))
-        } else if let Some((request, reply, text, original, context, peer, question)) = peer_reply {
+        let selected = if let Some((request, reply, text, original, context, peer, question)) =
+            peer_reply
+        {
             sender = peer;
             parent = original;
             shared = context;
@@ -234,13 +216,11 @@ impl DeliveryStore {
                  WHERE substr(i.stream, 1, 32) = ?3 AND substr(i.stream, 33, 64) = ?4
                    AND i.epoch = ?5 AND i.kind = 1 AND i.body IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM channel_tasks t WHERE t.cursor = i.id)
-                   AND (e.recipient = ?2 OR (e.recipient IS NULL AND ?8 IS NOT NULL AND g.actor IS ?6 AND substr(i.body,1,length(?8)) = ?8 AND length(trim(substr(i.body,length(?8)+1))) > 0))
-                   AND CASE WHEN e.recipient = ?2 AND (trim(i.body) GLOB '/work *' OR trim(i.body) GLOB '/steer *' OR trim(i.body) GLOB '/cancel *')
-                       THEN (g.actor IS ?6 AND NOT ?9) OR hex(g.actor) IN (SELECT value FROM json_each(?7))
-                       ELSE g.actor IS ?6 END
+                   AND (e.recipient = ?2 OR (e.recipient IS NULL AND ?7 IS NOT NULL AND g.actor IS ?6 AND substr(i.body,1,length(?7)) = ?7 AND length(trim(substr(i.body,length(?7)+1))) > 0))
+                   AND g.actor IS ?6
                    AND i.id > (SELECT cursor FROM ongoing_threads WHERE scope = ?1)
                  ORDER BY i.id LIMIT 1",
-                params![thread.scope, self.local.encode(), thread.channel, thread.peer.encode(), thread.epoch.to_be_bytes(), thread.origin, work_control_from, shared_thread.filter(|shared| shared.channel_mentions).map(|shared| format!("@{} ", shared.name)), forwards_work_commands],
+                params![thread.scope, self.local.encode(), thread.channel, thread.peer.encode(), thread.epoch.to_be_bytes(), thread.origin, shared_thread.filter(|shared| shared.channel_mentions).map(|shared| format!("@{} ", shared.name))],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Id>(1)?, row.get::<_, String>(2)?,row.get::<_,bool>(3)?)),
             ).optional()?;
             if let Some((cursor, source, text, channel_post)) = message {
@@ -493,162 +473,6 @@ impl DeliveryStore {
         tx.commit()?;
         Ok(())
     }
-
-    pub(crate) fn recover_work(&mut self, policies: &[Id]) -> Result<()> {
-        let allowed = serde_json::to_string(&policies.iter().map(hex::encode).collect::<Vec<_>>())
-            .map_err(io::Error::other)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let had_task_workers = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ongoing_work_tasks')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if had_task_workers {
-            tx.execute(
-                "UPDATE ongoing_work SET reported = 1, cancelled = 1,
-                 state = CASE WHEN state IN ('queued','running') THEN 'cancelled' ELSE state END
-                 WHERE id IN (SELECT run FROM ongoing_work_tasks)",
-                [],
-            )?;
-        }
-        tx.execute("UPDATE ongoing_work SET state = 'cancelled', cancelled = 1,
-            result = 'Work ' || lower(hex(id)) || ' authorization was revoked.'
-            WHERE state IN ('queued','running') AND NOT EXISTS (
-                SELECT 1 FROM ongoing_work_grants WHERE run = id AND lower(hex(policy)) IN (SELECT value FROM json_each(?1))
-            )", [allowed])?;
-        tx.execute("UPDATE ongoing_work SET state = CASE WHEN cancelled THEN 'cancelled' ELSE 'failed' END,
-            result = 'Work ' || lower(hex(id)) || CASE WHEN cancelled THEN ' was cancelled.' ELSE ' was interrupted.' END
-            WHERE state = 'running'", [])?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn claim_work(&mut self, scope: Id, policy: Id) -> Result<Option<Work>> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE ongoing_work SET state = 'failed', result = 'Work ' || lower(hex(id)) || ' expired in the queue.'
-             WHERE scope = ?1 AND state = 'queued' AND queued_at <= unixepoch() - 900",
-            [scope],
-        )?;
-        let work = tx
-            .query_row(
-                "SELECT id, instruction, revision, selection, queued_at + 900 - unixepoch()
-             FROM ongoing_work JOIN ongoing_work_grants ON id = run
-             WHERE scope = ?1 AND policy = ?2 AND state = 'queued' AND queued_at + 900 > unixepoch()
-             ORDER BY ongoing_work.rowid LIMIT 1",
-                params![scope, policy],
-                |row| {
-                    Ok(Work {
-                        id: row.get(0)?,
-                        instruction: row.get(1)?,
-                        commit: row.get(2)?,
-                        selection: row.get(3)?,
-                        remaining: u64::from(row.get::<_, u32>(4)?),
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(job) = &work {
-            tx.execute(
-                "UPDATE ongoing_work SET state = 'running' WHERE id = ?1",
-                [job.id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(work)
-    }
-
-    pub(crate) fn work_status(&self, scope: Id, id: Id) -> Result<Option<String>> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT state FROM ongoing_work WHERE scope = ?1 AND id = ?2",
-                params![scope, id],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
-
-    pub(crate) fn ask_work(&self, scope: Id, id: Id, feedback: &str) -> Result<bool> {
-        Ok(self.connection.execute(
-            "UPDATE ongoing_work SET feedback = ?3 WHERE scope = ?1 AND id = ?2 AND feedback IS NULL
-             AND cancelled = 0 AND state IN ('queued', 'running')", params![scope, id, feedback],
-        )? == 1)
-    }
-
-    pub(crate) fn cancel_work(&self, scope: Id, id: Id) -> Result<bool> {
-        Ok(self.connection.execute(
-            "UPDATE ongoing_work SET cancelled = 1,
-             result = CASE WHEN state = 'queued' THEN 'Work ' || lower(hex(id)) || ' was cancelled.' ELSE NULL END,
-             state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END
-             WHERE scope = ?1 AND id = ?2 AND state IN ('queued', 'running')", params![scope, id],
-        )? == 1)
-    }
-
-    pub(crate) fn work_control(&mut self, id: Id) -> Result<(bool, Option<String>)> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let response = tx.query_row(
-            "SELECT cancelled, feedback FROM ongoing_work WHERE id = ?1 AND state = 'running' AND queued_at + 900 > unixepoch()",
-            [id],
-            |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
-        )?;
-        if response.1.is_some() {
-            tx.execute(
-                "UPDATE ongoing_work SET feedback = NULL WHERE id = ?1",
-                [id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(response)
-    }
-
-    pub(crate) fn finish_work(
-        &mut self,
-        id: Id,
-        publish: impl FnOnce() -> io::Result<String>,
-    ) -> Result<()> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let active = tx.query_row(
-            "SELECT cancelled, queued_at + 900 <= unixepoch() FROM ongoing_work WHERE id = ?1 AND state = 'running'",
-            [id], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
-        ).optional()?;
-        let run = hex::encode(id);
-        let (state, result) = match active {
-            None => return Ok(()),
-            Some((true, _)) => ("cancelled", format!("Work {run} was cancelled.")),
-            Some((false, true)) => ("failed", format!("Work {run} expired.")),
-            Some((false, false)) => match publish() {
-                Ok(reply) => ("completed", format!("Work {run} completed. {reply}")),
-                Err(error) => {
-                    eprintln!("Howl microVM work {run} ended. {error}");
-                    let reason = match error
-                        .get_ref()
-                        .and_then(|err| err.downcast_ref::<crate::provider_broker::Error>())
-                    {
-                        Some(crate::provider_broker::Error::NativeSubagent) => {
-                            format!("failed. {error}")
-                        }
-                        _ => "ended before completion.".to_owned(),
-                    };
-                    ("failed", format!("Work {run} {reason}"))
-                }
-            },
-        };
-        tx.execute(
-            "UPDATE ongoing_work SET state = ?2, result = ?3 WHERE id = ?1",
-            params![id, state, result],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
 }
 
 pub(super) fn publication(
@@ -888,7 +712,7 @@ mod tests {
         store.prepare_thread(thread).unwrap();
         assert!(
             store
-                .next_ongoing(thread, &schedules, "[]", false, None, 10)
+                .next_ongoing(thread, &schedules, None, 10)
                 .unwrap()
                 .is_none()
         );
@@ -897,7 +721,7 @@ mod tests {
         let mut store = DeliveryStore::open(&path, &[9; 32], local).unwrap();
         store.prepare_thread(thread).unwrap();
         let turn = store
-            .next_ongoing(thread, &schedules, "[]", false, None, 500)
+            .next_ongoing(thread, &schedules, None, 500)
             .unwrap()
             .unwrap();
         assert!(turn.source == Source::Schedule);
@@ -905,7 +729,7 @@ mod tests {
         assert_eq!(turn.github_pull_requests.as_deref(), Some("pallets/click"));
         assert!(
             store
-                .next_ongoing(thread, &schedules, "[]", false, None, 500)
+                .next_ongoing(thread, &schedules, None, 500)
                 .unwrap()
                 .is_none()
         );
@@ -916,13 +740,13 @@ mod tests {
         );
         assert!(
             store
-                .next_ongoing(thread, &schedules, "[]", false, None, 559)
+                .next_ongoing(thread, &schedules, None, 559)
                 .unwrap()
                 .is_none()
         );
         assert!(
             store
-                .next_ongoing(thread, &schedules, "[]", false, None, 560)
+                .next_ongoing(thread, &schedules, None, 560)
                 .unwrap()
                 .is_some()
         );
@@ -998,8 +822,6 @@ mod tests {
                     .next_ongoing(
                         thread,
                         &[],
-                        "[]",
-                        false,
                         Some(SharedThread {
                             name: "changed",
                             id: [9; 32],
@@ -1014,8 +836,6 @@ mod tests {
                 .next_ongoing(
                     thread,
                     &[],
-                    "[]",
-                    false,
                     Some(SharedThread {
                         name: "review",
                         id: shared,
@@ -1042,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn delegated_commands_and_integration_chat_reach_separate_conversations() {
+    fn integration_messages_stay_in_their_own_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let local = Device {
             account: [1; 32],
@@ -1096,18 +916,11 @@ mod tests {
                 )
                 .unwrap();
         }
-        let delegates = serde_json::to_string(&[hex::encode_upper(actor)]).unwrap();
-        for (thread, delegates, forwarded, expected) in [
-            (bot, "[]", true, "chat"),
-            (owner, delegates.as_str(), false, "/steer run change"),
-        ] {
-            let read = |store: &mut DeliveryStore| {
-                store
-                    .next_ongoing(thread, &[], delegates, forwarded, None, 10)
-                    .unwrap()
-            };
-            assert_eq!(read(&mut store).unwrap().text, expected);
-            assert!(read(&mut store).is_none());
-        }
+        let read =
+            |store: &mut DeliveryStore, thread| store.next_ongoing(thread, &[], None, 10).unwrap();
+        assert_eq!(read(&mut store, bot).unwrap().text, "/steer run change");
+        assert_eq!(read(&mut store, bot).unwrap().text, "chat");
+        assert!(read(&mut store, bot).is_none());
+        assert!(read(&mut store, owner).is_none());
     }
 }
