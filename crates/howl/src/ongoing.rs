@@ -2,9 +2,9 @@ mod context;
 mod github;
 mod host_work;
 mod tokens;
-mod work;
+mod tools;
 
-pub(crate) use work::WorkTools;
+pub(crate) use tools::WorkTools;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -46,7 +46,7 @@ const REPLY_ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
 struct Configuration {
     model: Option<String>,
     context: Option<context::Policy>,
-    work_runner: Option<work::RunnerConfig>,
+    work_runner: Option<tools::RunnerConfig>,
     conversations: Vec<Conversation>,
 }
 
@@ -216,7 +216,7 @@ struct AgentContext<F> {
     observer: ObserverProvider,
     identity: LocalIdentity,
     profile: Id,
-    work_runner: Option<work::Runner>,
+    work_runner: Option<tools::Runner>,
     sending_peer: Arc<tokio::sync::Mutex<()>>,
     harness: F,
 }
@@ -270,7 +270,7 @@ where
     let work_runner = conversations
         .iter()
         .any(|(conversation, _)| conversation.work)
-        .then(|| work::Runner::load(state, config.work_runner))
+        .then(|| tools::Runner::load(state, config.work_runner))
         .transpose()?;
     let identity = LocalIdentity::load_or_create(state)?;
     let mut work_policies = Vec::new();
@@ -349,7 +349,7 @@ where
             ));
         }
         if conversation.work {
-            threads.spawn(work::serve(
+            threads.spawn(tools::serve(
                 context.clone(),
                 conversation.clone(),
                 origin,
@@ -487,7 +487,7 @@ where
         };
         if conversation.work
             && input.source == OngoingSource::DirectMessage
-            && let Some(reply) = work::command(&delivery, thread.scope, &input.text)?
+            && let Some(reply) = tools::command(&delivery, thread.scope, &input.text)?
         {
             delivery
                 .finish_ongoing(input.id, &reply, false)
@@ -649,7 +649,6 @@ where
                     context.state.clone(),
                     thread,
                     conversation,
-                    &snapshot,
                     context.sending_peer.clone(),
                     channel_mode,
                 ));

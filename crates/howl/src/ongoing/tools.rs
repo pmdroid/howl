@@ -3,10 +3,7 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::*;
-use crate::{
-    delivery::{Work, WorkGrant},
-    microvm::Guest,
-};
+use crate::{delivery::Work, microvm::Guest};
 
 const LIMIT: Duration = Duration::from_secs(900);
 
@@ -87,18 +84,10 @@ impl Worker {
 pub(crate) struct WorkTools {
     state: PathBuf,
     thread: OngoingThread,
-    grant: Option<WorkGrant>,
     peers: Vec<AgentPeer>,
     task_threads: bool,
     asking_turn: AtomicI64,
     sending_peer: Arc<tokio::sync::Mutex<()>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StartWork {
-    request_key: String,
-    instruction: String,
 }
 
 #[derive(Deserialize)]
@@ -133,21 +122,12 @@ impl WorkTools {
         state: PathBuf,
         thread: OngoingThread,
         conversation: &Conversation,
-        snapshot: &Snapshot,
         sending_peer: Arc<tokio::sync::Mutex<()>>,
         channel_mode: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             state,
             thread,
-            grant: conversation
-                .work_policy
-                .filter(|_| !channel_mode)
-                .map(|policy| WorkGrant {
-                    policy,
-                    commit: snapshot.commit().to_owned(),
-                    selection: snapshot.selection(),
-                }),
             peers: if channel_mode {
                 Vec::new()
             } else {
@@ -175,12 +155,9 @@ impl WorkTools {
 
     pub(crate) async fn call(&self, tool: &str, arguments: Value) -> io::Result<String> {
         let turn = self.asking_turn.load(Ordering::Acquire);
-        match (tool, &self.grant) {
-            ("start_work", Some(grant)) => self
-                .start(arguments, grant)
-                .map(|id| format!("Work {id} queued.")),
-            ("send_peer", _) if turn > 0 => self.send_peer(arguments, turn).await,
-            ("task_thread", _) if self.task_threads => {
+        match tool {
+            "send_peer" if turn > 0 => self.send_peer(arguments, turn).await,
+            "task_thread" if self.task_threads => {
                 self.authorized_store()?;
                 let command = serde_json::from_value(arguments).map_err(io::Error::other)?;
                 let result =
@@ -189,31 +166,6 @@ impl WorkTools {
             }
             _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
-    }
-
-    fn start(&self, arguments: Value, grant: &WorkGrant) -> io::Result<String> {
-        let request: StartWork = serde_json::from_value(arguments).map_err(io::Error::other)?;
-        if request.request_key.is_empty()
-            || request.request_key.len() > 64
-            || !request
-                .request_key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-            || request.instruction.trim().is_empty()
-            || request.instruction.len() > 8192
-        {
-            return Err(invalid("invalid work request key or instruction"));
-        }
-        let mut store = self.authorized_store()?;
-        let id = store
-            .queue_work(
-                self.thread.scope,
-                &request.request_key,
-                &request.instruction,
-                grant,
-            )
-            .map_err(io::Error::other)?;
-        Ok(hex::encode(id))
     }
 
     async fn send_peer(&self, arguments: Value, turn: i64) -> io::Result<String> {
