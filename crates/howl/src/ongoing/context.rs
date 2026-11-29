@@ -51,7 +51,7 @@ fn format_prompt(
     pulls: Option<&[github::PullRequest]>,
     recent_channel: &[Value],
 ) -> String {
-    const REPLY_GUIDANCE: &str = "Write the answer directly in your final message. Howl delivers that answer to the conversation automatically. Keep tool activity out of the reply. The agent_host_os field describes your host. If the sender asks about their own device, say what you can determine.";
+    const REPLY_GUIDANCE: &str = "Write the answer directly in your final message. Howl delivers that answer to the conversation automatically. Keep tool activity out of the reply. The agent_host_os field describes your host. If the sender asks which operating system they are running, say their device’s operating system is unknown to you. Give your own host OS separately if helpful.";
     const CHANNEL_GUIDANCE: &str = " Recent channel messages are shared background. Follow the current input, and use reply links and authors to understand the discussion.";
     let channel_guidance = if recent_channel.is_empty() {
         ""
