@@ -109,7 +109,7 @@ async fn github_fixture(github_id: i64, prior_polls: usize) -> (Server, Arc<Prov
                 "/user",
                 get(move |headers| async move { github_user(headers, github_id) }),
             )
-            .route("/applications/fixtureapp/grant", delete(upstream_revoke))
+            .route("/applications/fixtureapp/token", delete(upstream_revoke))
             .with_state(upstream.clone()),
     )
     .await;

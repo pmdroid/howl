@@ -81,7 +81,7 @@ async fn postgres_mailbox_retains_scopes_and_bounds_opaque_envelopes() {
         .get()
         .await
         .unwrap()
-        .batch_execute("CREATE ROLE howl_control_runtime LOGIN")
+        .batch_execute("DO $$ BEGIN CREATE ROLE howl_control_runtime LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
         .await
         .unwrap();
     Mailbox::migrate(&owner).await.unwrap();

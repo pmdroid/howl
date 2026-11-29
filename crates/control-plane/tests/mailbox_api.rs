@@ -190,7 +190,7 @@ async fn enrolled_http_mailbox_retains_fetch_and_requires_exact_authorized_ack()
         .get()
         .await
         .unwrap()
-        .batch_execute("CREATE ROLE howl_control_runtime LOGIN")
+        .batch_execute("DO $$ BEGIN CREATE ROLE howl_control_runtime LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
         .await
         .unwrap();
     migrate(&owner).await.unwrap();
@@ -233,6 +233,17 @@ async fn enrolled_http_mailbox_retains_fetch_and_requires_exact_authorized_ack()
     );
     let digest = hex::encode(Sha256::digest(&frame));
     let deposit = json!({ "recipient": hex::encode(bob.id), "ciphertext": contents });
+    assert_eq!(
+        server
+            .send(&alice, "deposit", deposit.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    owner.get().await.unwrap().execute(
+        "INSERT INTO howl_control.enabled_mailboxes SELECT account_id FROM howl_control.enrollment_pins WHERE github_id IN (10, 11)",
+        &[],
+    ).await.unwrap();
     let deposit_body = serde_json::to_vec(&deposit).unwrap();
     assert!(deposit_body.len() > 4096);
     let proof = server.proof(&alice, "mailbox-deposit", &deposit_body).await;

@@ -315,6 +315,37 @@ async fn named_device_details_stay_with_the_owner() {
             {"device":other_id,"name":"Peer Mac","kind":"relay"}
         ])
     );
+    let home = "https://home.example.test/";
+    let relay = "https://peer.example.test/";
+    let status = "/v2/discovery/status";
+    assert_eq!(
+        native
+            .post(
+                &server,
+                status,
+                MESH_STATUS_OPERATION,
+                &json!({
+                    "paths": [], "home_relay": "http://home.example.test/"
+                })
+            )
+            .await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        native.post(&server, status, MESH_STATUS_OPERATION, &json!({
+            "home_relay": home,
+            "paths": [{"device": other_id, "kind": "direct", "direct_rtt_us": 900, "relay_rtt_us": 65000, "relay": relay}]
+        })).await,
+        StatusCode::NO_CONTENT
+    );
+    let measured = success(read(&owner, &server, &device).await).await;
+    assert_eq!(measured["home_relay"], home);
+    assert_eq!(
+        measured["connections"],
+        json!([
+            {"device": other_id, "name": "Peer Mac", "kind": "direct", "direct_rtt_us": 900, "relay_rtt_us": 65000, "relay": relay}
+        ])
+    );
     let foreign_view = success(read(&foreign, &server, &device).await).await;
     assert!(foreign_view.get("online").is_none());
     assert_eq!(foreign_view["connections"], json!([]));
@@ -332,4 +363,5 @@ async fn named_device_details_stay_with_the_owner() {
     assert_eq!(offline["online"], false);
     assert!(offline.get("last_seen_at").is_some());
     assert_eq!(offline["connections"], json!([]));
+    assert!(offline.get("home_relay").is_none());
 }

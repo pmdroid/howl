@@ -42,6 +42,8 @@ function renderMesh(view) {
   const status = view.online === true ? "Online" : view.online === false ? "Offline" : "Unknown";
   element("mesh-status").textContent = status;
   timestamp(element("last-seen"), view.last_seen_at);
+  element("home-relay-row").hidden = !view.home_relay;
+  element("home-relay").textContent = view.home_relay ?? "";
   const connections = view.connections ?? [];
   const serialized = JSON.stringify(connections);
   if (serialized !== renderedConnections) {
@@ -55,6 +57,17 @@ function renderMesh(view) {
       const kind = document.createElement("span");
       kind.textContent = connection.kind === "direct" ? "Direct" : "Relay";
       item.append(peer, kind);
+      for (const [label, latency] of [["Direct", connection.direct_rtt_us], ["Relay", connection.relay_rtt_us]]) {
+        if (latency === undefined) continue;
+        const metric = document.createElement("span");
+        metric.textContent = label + " " + (latency / 1000).toFixed(1) + " ms";
+        item.append(metric);
+      }
+      if (connection.relay) {
+        const relay = document.createElement("code");
+        relay.textContent = connection.relay;
+        item.append(relay);
+      }
       return item;
     });
     element("peer-connections").replaceChildren(...items);
@@ -79,16 +92,24 @@ function render(view) {
   element("network-name").textContent = view.network_name ?? "";
   element("network-id").textContent = view.network_id;
   element("endpoint-id").textContent = view.endpoint_id;
-  element("route-status-row").hidden = Boolean(view.route);
+  element("route-set-row").hidden = !view.discovery?.addresses.length;
+  element("route-set").replaceChildren(...(view.discovery?.addresses ?? []).map(address => {
+    const item = document.createElement("li");
+    item.textContent = address;
+    return item;
+  }));
+  element("route-relay-row").hidden = !view.discovery?.relay;
+  element("route-relay").textContent = view.discovery?.relay ?? "";
+  element("route-status-row").hidden = Boolean(view.discovery ?? view.route);
   element("route-status").textContent = view.last_route_at ? "Address expired" : "No address published";
-  element("route-ip-row").hidden = !view.route;
+  element("route-ip-row").hidden = !view.route || Boolean(view.discovery);
   element("route-ip").textContent = view.route?.ip ?? "";
-  element("route-port-row").hidden = !view.route;
+  element("route-port-row").hidden = !view.route || Boolean(view.discovery);
   element("route-port").textContent = view.route?.port ?? "";
   timestamp(element("requested"), view.requested_at);
   timestamp(element("admitted"), view.approved_at);
   timestamp(element("last-route"), view.last_route_at);
-  timestamp(element("route-expires"), view.route?.expires_at);
+  timestamp(element("route-expires"), view.discovery?.expires_at ?? view.route?.expires_at);
   renderMesh(view);
 }
 

@@ -6,7 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -17,7 +17,7 @@ use crate::{
         Deposit, EnrolledDevice, EnrolledSubmission, Envelope, FRAME_LIMIT, Header, Limits,
         Mailbox, MailboxError, MailingAddress, Stream,
     },
-    proof, request_proof,
+    proof, request_proof, web_login,
 };
 
 const DEPOSIT: &str = "mailbox-deposit";
@@ -88,6 +88,63 @@ pub(crate) fn routes() -> Router<Arc<ControlPlane>> {
         .route("/v1/mailbox/fetch", post(fetch))
         .route("/v1/mailbox/range", post(range))
         .route("/v1/mailbox/ack", post(acknowledge))
+}
+
+pub(crate) fn settings_routes() -> Router<Arc<ControlPlane>> {
+    Router::new().route("/api/mailbox/settings", get(setting).post(set_setting))
+}
+
+#[derive(Deserialize, Serialize)]
+struct Setting {
+    enabled: bool,
+}
+
+async fn setting(
+    State(control): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+) -> Result<Json<Setting>> {
+    let owner = web_login::owner(&control, &headers).await?;
+    let enabled = control
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM howl_control.enabled_mailboxes
+         JOIN howl_control.enrollment_pins USING (account_id) WHERE github_id = $1)",
+            &[&owner],
+        )
+        .await?
+        .get(0);
+    Ok(Json(Setting { enabled }))
+}
+
+async fn set_setting(
+    State(control): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+    Json(setting): Json<Setting>,
+) -> Result<Json<Setting>> {
+    web_login::same_origin(&control, &headers)?;
+    let owner = web_login::owner(&control, &headers).await?;
+    let connection = control.pool.get().await?;
+    let enabled = if setting.enabled {
+        connection.query_opt(
+            "WITH account AS (SELECT account_id FROM howl_control.enrollment_pins WHERE github_id = $1),
+             saved AS (INSERT INTO howl_control.enabled_mailboxes SELECT account_id FROM account
+                       ON CONFLICT DO NOTHING)
+             SELECT account_id FROM account",
+            &[&owner],
+        ).await?.is_some()
+    } else {
+        connection
+            .execute(
+                "DELETE FROM howl_control.enabled_mailboxes USING howl_control.enrollment_pins
+             WHERE enabled_mailboxes.account_id = enrollment_pins.account_id AND github_id = $1",
+                &[&owner],
+            )
+            .await?;
+        false
+    };
+    Ok(Json(Setting { enabled }))
 }
 
 impl ControlPlane {
@@ -371,7 +428,7 @@ async fn authenticate(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<TrustedDevice> {
-    Ok(control
+    let caller = control
         .authorize_enrolled_in(
             tx,
             operation,
@@ -379,5 +436,16 @@ async fn authenticate(
             &request_proof(headers)?,
             body,
         )
-        .await?)
+        .await?;
+    if tx
+        .query_opt(
+            "SELECT 1 FROM howl_control.enabled_mailboxes WHERE account_id = $1",
+            &[&&caller.account_id()[..]],
+        )
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::Storage(StatusCode::FORBIDDEN));
+    }
+    Ok(caller)
 }

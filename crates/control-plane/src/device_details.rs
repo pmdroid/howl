@@ -7,10 +7,10 @@ use axum::{
     routing::{get, post},
 };
 use howl::{
-    discovery::{RouteHint, now},
+    discovery::{RouteHint, now, read_routes},
     enrollment::hosted::Candidate,
     identity::PeerCertificate,
-    transport::{PathKind, PeerPath},
+    transport::PeerPath,
 };
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Transaction;
@@ -95,6 +95,10 @@ struct Details {
     last_route_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route: Option<Route>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery: Option<Discovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_relay: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -105,10 +109,17 @@ struct Route {
 }
 
 #[derive(Serialize)]
+struct Discovery {
+    addresses: Vec<std::net::SocketAddr>,
+    relay: Option<String>,
+    expires_at: String,
+}
+
+#[derive(Serialize)]
 struct Connection {
-    device: String,
+    #[serde(flatten)]
+    path: PeerPath,
     name: String,
-    kind: PathKind,
 }
 
 async fn peer_connections(
@@ -142,11 +153,7 @@ async fn peer_connections(
         .into_iter()
         .filter_map(|path| {
             let name = names.get(&path.device)?.clone();
-            Some(Connection {
-                device: path.device,
-                name,
-                kind: path.kind,
-            })
+            Some(Connection { path, name })
         })
         .collect())
 }
@@ -215,11 +222,13 @@ async fn details(tx: &Transaction<'_>, github: i64, device: &Id) -> Result<Detai
          to_char(COALESCE(d.requested_at,CASE WHEN NOT $8 THEN LEAST(l.requested_at,n.requested_at) END) AT TIME ZONE 'UTC',
                  'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
          to_char(COALESCE(d.approved_at,CASE WHEN NOT $8 THEN l.approved_at END) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
-         to_char(to_timestamp(h.issued_millis / 1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+         to_char(to_timestamp(GREATEST(h.issued_millis, s.issued_millis) / 1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
          h.hint,
          to_char(to_timestamp(h.expires_millis / 1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
          to_char(m.seen_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
-         m.seen_at > clock_timestamp() - interval '35 seconds', m.paths
+         m.seen_at > clock_timestamp() - interval '35 seconds', m.paths,
+         s.hint, to_char(to_timestamp(s.expires_millis / 1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+         m.home_relay
          FROM (VALUES (1)) AS anchor(x)
          LEFT JOIN howl_control.device_details d ON d.github_id=$1 AND d.device_id=$2
          LEFT JOIN howl_control.device_link_requests l ON l.github_id=$1 AND l.device_id=$2 AND l.peer=$3
@@ -228,6 +237,8 @@ async fn details(tx: &Transaction<'_>, github: i64, device: &Id) -> Result<Detai
              AND e.authority_head=$5 AND e.designation_digest=$6 AND e.signing_key=$7
          LEFT JOIN howl_control.route_hints h ON h.account_id=e.account_id AND h.device_id=e.device_id
              AND h.authority_head=e.authority_head AND h.designation_digest=e.designation_digest AND h.device_sequence=e.sequence
+         LEFT JOIN howl_control.route_sets s ON s.account_id=e.account_id AND s.device_id=e.device_id
+             AND s.authority_head=e.authority_head AND s.designation_digest=e.designation_digest AND s.device_sequence=e.sequence
          LEFT JOIN howl_control.mesh_status m ON m.account_id=e.account_id AND m.device_id=e.device_id
              AND m.authority_head=e.authority_head AND m.designation_digest=e.designation_digest AND m.device_sequence=e.sequence",
         &[&github, &&device[..], &&peer.as_bytes()[..], &&account[..], &&head[..], &&designation[..], &&peer.signing_public()[..], &admitted],
@@ -238,14 +249,26 @@ async fn details(tx: &Transaction<'_>, github: i64, device: &Id) -> Result<Detai
     {
         return Err(Error::Conflict);
     }
+    let clock = now().map_err(|_| Error::Internal)?;
     let route = if let Some(bytes) = row.get::<_, Option<&[u8]>>(5) {
         let hint = RouteHint::from_bytes(bytes.try_into().map_err(|_| Error::Internal)?);
-        hint.address(&peer, now().map_err(|_| Error::Internal)?)
+        hint.address(&peer, clock)
             .map_err(|_| Error::Internal)?
             .map(|address| Route {
                 ip: address.ip().to_string(),
                 port: address.port(),
                 expires_at: row.get(6),
+            })
+    } else {
+        None
+    };
+    let discovery = if let Some(bytes) = row.get::<_, Option<&[u8]>>(10) {
+        read_routes(bytes, &peer, clock)
+            .map_err(|_| Error::Internal)?
+            .map(|routes| Discovery {
+                addresses: routes.addresses,
+                relay: routes.relay.map(|url| url.to_string()),
+                expires_at: row.get(11),
             })
     } else {
         None
@@ -274,6 +297,8 @@ async fn details(tx: &Transaction<'_>, github: i64, device: &Id) -> Result<Detai
         approved_at: row.get(3),
         last_route_at: row.get(4),
         route,
+        discovery,
+        home_relay: (online == Some(true)).then(|| row.get(12)).flatten(),
     })
 }
 

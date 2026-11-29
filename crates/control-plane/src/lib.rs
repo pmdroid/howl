@@ -120,6 +120,7 @@ impl ControlPlane {
                 .merge(link::routes())
                 .merge(device_details::routes())
                 .merge(account_network::routes())
+                .merge(mailbox_http::settings_routes())
                 .merge(account_dashboard::routes());
         }
         app.route("/healthz", get(health))
@@ -172,6 +173,10 @@ pub async fn migrate(pool: &Pool) -> Result<()> {
     tx.batch_execute(include_str!("../migrations/012_network_display_name.sql"))
         .await?;
     tx.batch_execute(include_str!("../migrations/013_mesh_status.sql"))
+        .await?;
+    tx.batch_execute(include_str!("../migrations/014_mailbox_opt_in.sql"))
+        .await?;
+    tx.batch_execute(include_str!("../migrations/015_discovery_v2.sql"))
         .await?;
     tx.commit().await?;
     Ok(())

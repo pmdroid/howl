@@ -50,7 +50,7 @@ async fn browser_login_binds_callback_and_revokes_owner_session() {
                 "/user",
                 get(move |headers| async move { github_user(headers, id) }),
             )
-            .route("/applications/fixtureapp/grant", delete(upstream_revoke))
+            .route("/applications/fixtureapp/token", delete(upstream_revoke))
             .with_state(policy.clone()),
     )
     .await;
@@ -165,6 +165,42 @@ async fn browser_login_binds_callback_and_revokes_owner_session() {
     assert_eq!(dashboard["account_managed"], true);
     assert_eq!(dashboard["pending"], json!([]));
     assert_eq!(dashboard["approved"], json!([]));
+    let mailbox = format!("{}/api/mailbox/settings", server.url);
+    let settings = || http.get(&mailbox).header(header::COOKIE, &session);
+    let change = |enabled, origin| {
+        http.post(&mailbox)
+            .header(header::COOKIE, &session)
+            .header(header::ORIGIN, origin)
+            .json(&json!({"enabled": enabled}))
+    };
+    assert_eq!(
+        http.get(&mailbox).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        success(settings().send().await.unwrap()).await,
+        json!({"enabled": false})
+    );
+    assert_eq!(
+        change(true, "https://another.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        success(change(true, ORIGIN).send().await.unwrap()).await,
+        json!({"enabled": true})
+    );
+    assert_eq!(
+        success(settings().send().await.unwrap()).await,
+        json!({"enabled": true})
+    );
+    assert_eq!(
+        success(change(false, ORIGIN).send().await.unwrap()).await,
+        json!({"enabled": false})
+    );
     assert_eq!(
         hex::decode(dashboard["network"].as_str().unwrap())
             .unwrap()

@@ -132,7 +132,7 @@ async fn github_login_and_owner_approval_connect_two_devices_over_iroh() {
                 let observed = observed.clone();
                 async move {
                     let lookup = request.method() == Method::GET
-                        && request.uri().path().starts_with("/v1/discovery/hints/");
+                        && request.uri().path().starts_with("/v2/discovery/hints/");
                     let response = next.run(request).await;
                     if lookup && response.status().is_success() {
                         observed.fetch_add(1, Ordering::SeqCst);

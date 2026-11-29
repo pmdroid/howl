@@ -167,7 +167,7 @@ impl GitHub {
         let revoked = self
             .http
             .delete(format!(
-                "{}/applications/{}/grant",
+                "{}/applications/{}/token",
                 self.api, self.client_id
             ))
             .basic_auth(&self.client_id, Some(&*self.client_secret))
