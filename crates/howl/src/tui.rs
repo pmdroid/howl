@@ -591,10 +591,17 @@ impl App {
         let Some(prefix) = skills::prefix(&self.draft) else {
             return Vec::new();
         };
+        let channel = self
+            .draft
+            .split_whitespace()
+            .next()
+            .and_then(|prefix| self.recipient(prefix).ok().flatten())
+            .map(|(channel, _)| channel)
+            .or(self.channel);
         self.personal_skills
             .names()
             .chain(
-                self.channel
+                channel
                     .and_then(|channel| self.project_skills.get(&channel))
                     .into_iter()
                     .flat_map(Skills::names),
@@ -617,7 +624,7 @@ impl App {
             return false;
         };
         let start = self.draft.len() - skills::prefix(&self.draft).unwrap_or_default().len();
-        if start + name.len() + 1 <= node::CHAT_LIMIT {
+        if start + name.len() < node::CHAT_LIMIT {
             self.draft.truncate(start);
             self.draft.push_str(&name);
             self.draft.push(' ');

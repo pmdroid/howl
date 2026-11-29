@@ -545,6 +545,14 @@ fn skills_complete_with_tab_and_mouse_without_changing_the_destination() {
     click(&mut app, |hit| matches!(hit, Hit::Skill(0)));
     assert_eq!(app.draft, "Please $release ");
     assert_eq!(app.conversation(), Some((CHANNEL, Some(PEER))));
+
+    let other_channel = [3; 32];
+    app.channels.push(ChannelSummary {
+        id: other_channel,
+        peers: Vec::new(),
+    });
+    app.draft = format!("{} $rev", app.destination_label((other_channel, None)));
+    assert!(app.skill_suggestions().is_empty());
 }
 
 #[test]
