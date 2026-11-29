@@ -3,7 +3,7 @@ mod github;
 mod tokens;
 mod work;
 
-pub(crate) use work::{WorkTools, is_worker_command};
+pub(crate) use work::WorkTools;
 
 use std::{
     collections::HashSet,
