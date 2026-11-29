@@ -55,20 +55,25 @@ struct Capture {
 #[derive(Default)]
 struct ReplyBuffer {
     v1: String,
+    last_tool: usize,
+    has_attachments: bool,
     v2: Vec<(v2::MessageId, String)>,
 }
 
 impl ReplyBuffer {
     fn receive(&mut self, event: &Event) -> io::Result<()> {
         match event {
-            Event::Update(update) => {
-                if let v1::SessionUpdate::AgentMessageChunk(chunk) = &update.update {
-                    match &chunk.content {
-                        v1::ContentBlock::Text(text) => append(&mut self.v1, &text.text)?,
-                        block => append_attachment(&mut self.v1, block)?,
+            Event::Update(update) => match &update.update {
+                v1::SessionUpdate::ToolCall(_) => self.last_tool = self.v1.len(),
+                v1::SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
+                    v1::ContentBlock::Text(text) => append(&mut self.v1, &text.text)?,
+                    block => {
+                        self.has_attachments = true;
+                        append_attachment(&mut self.v1, block)?;
                     }
-                }
-            }
+                },
+                _ => {}
+            },
             Event::UpdateV2(update) => match &update.update {
                 v2::SessionUpdate::AgentMessageChunk(chunk) => {
                     append_v2(self.message(&chunk.message_id)?, &chunk.content)?;
@@ -105,8 +110,11 @@ impl ReplyBuffer {
         Ok(&mut self.v2[index].1)
     }
 
-    fn finish(self) -> io::Result<String> {
+    fn finish(mut self) -> io::Result<String> {
         let text = if self.v2.is_empty() {
+            if !self.has_attachments && !self.v1[self.last_tool..].trim().is_empty() {
+                self.v1.drain(..self.last_tool);
+            }
             self.v1
         } else {
             self.v2
@@ -234,6 +242,21 @@ mod tests {
         assert!(text.contains("File: file:///example.rs (text/plain)"));
         assert!(text.contains("    first\n    second"));
         assert!(!text.contains("private reasoning"));
+    }
+
+    #[test]
+    fn a_reply_after_tool_use_excludes_earlier_narration() {
+        let mut reply = ReplyBuffer::default();
+        reply.receive(&text_event("I’ll look up a tool.")).unwrap();
+        reply
+            .receive(&Event::Update(Box::new(v1::SessionNotification::new(
+                "session",
+                v1::SessionUpdate::ToolCall(v1::ToolCall::new("read", "Read a file")),
+            ))))
+            .unwrap();
+        reply.receive(&text_event("The answer is ")).unwrap();
+        reply.receive(&text_event("42.")).unwrap();
+        assert_eq!(reply.finish().unwrap(), "The answer is 42.");
     }
 
     #[test]
