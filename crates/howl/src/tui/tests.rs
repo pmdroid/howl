@@ -100,6 +100,7 @@ fn cursor_deduplicates_reconnect_and_permission_loss_clears_the_view() {
         catalog: Some(Catalog {
             device: Err(invalid("Unavailable")),
             channels: Err(io::ErrorKind::PermissionDenied.into()),
+            peer_labels: BTreeMap::new(),
         }),
         view: Some(ViewUpdate {
             project: None,
@@ -127,6 +128,7 @@ fn removed_direct_peer_cannot_reroute_an_unsent_draft_to_the_channel() {
     app.update(Update {
         catalog: Some(Catalog {
             device: Err(invalid("Unavailable")),
+            peer_labels: BTreeMap::new(),
             channels: Ok(vec![ChannelSummary {
                 id: CHANNEL,
                 peers: Vec::new(),
@@ -468,4 +470,45 @@ fn composer_starts_in_channel_chat_and_clicking_a_suggestion_opens_a_dm() {
         key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         InputOutcome::Action(Action::Direct { channel: CHANNEL, peer: PEER, text, .. }) if text == "H"
     ));
+}
+
+#[test]
+fn catalog_names_appear_in_the_header_and_direct_messages() {
+    let mut app = app();
+    let local = [8; 32];
+    app.update(Update {
+        catalog: Some(Catalog {
+            device: Ok(LocalDevice {
+                id: local,
+                certificate: String::new(),
+                fingerprint: String::new(),
+                enrolled: true,
+            }),
+            channels: Ok(vec![ChannelSummary {
+                id: CHANNEL,
+                peers: vec![PEER],
+            }]),
+            peer_labels: BTreeMap::from([
+                (hex::encode(local), "Mac mini".into()),
+                (hex::encode(PEER), "Claude Code".into()),
+            ]),
+        }),
+        view: None,
+        delivery: None,
+    });
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw(frame, &app);
+        })
+        .unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("Howl · Mac mini"));
+    assert!(screen.contains("@Claude Code"));
 }

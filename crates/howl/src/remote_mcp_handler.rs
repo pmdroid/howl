@@ -35,9 +35,8 @@ use crate::{
         NewIntegrationRun,
     },
     enrollment::ChannelPermission,
-    identity::StateDirectory,
     interaction::{AgentAddress, LocalInteraction, Receipt},
-    node,
+    node, peer_names,
     remote_mcp::{
         self, IntegrationPermission, authenticated,
         cursors::{CursorInput, CursorKey, RemoteEventPage},
@@ -165,11 +164,7 @@ impl GatewayTools {
         let state = self.state.clone();
         self.read_local(move |local| {
             let agents = local.agents(channel)?;
-            let mut peer_names: BTreeMap<String, String> = StateDirectory::open(&state)
-                .and_then(|directory| directory.read_bounded("peer-labels.json", 16 * 1024))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default();
+            let mut peer_names = peer_names::load(&state);
             peer_names.retain(|device, _| agents.iter().any(|agent| &agent.device == device));
             Ok(Agents { agents, peer_names })
         })

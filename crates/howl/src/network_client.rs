@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
     net::SocketAddr,
     path::Path,
@@ -17,6 +17,7 @@ use crate::{
     discovery_client,
     enrollment::hosted::{self, Candidate, Network},
     identity::{LocalIdentity, PeerCertificate, StateDirectory, retry_state_lock},
+    peer_names,
     transport::{Transport, on_link, tailnet_address},
 };
 
@@ -53,6 +54,7 @@ struct Status {
     network: Option<String>,
     founder: Option<String>,
     snapshot: Option<Network>,
+    device_names: Option<BTreeMap<String, String>>,
     authority: Vec<String>,
     designation: Option<String>,
     pending: Vec<Candidate>,
@@ -140,6 +142,7 @@ async fn status(client: &ControlClient) -> io::Result<Status> {
             network: None,
             founder: None,
             snapshot: None,
+            device_names: None,
             authority: Vec::new(),
             designation: None,
             pending: Vec::new(),
@@ -234,6 +237,9 @@ async fn sync(
     if *previous != Some(digest) {
         retry_state_lock(|| hosted::apply(state, network, snapshot)).await?;
         *previous = Some(digest);
+    }
+    if let Some(names) = &view.device_names {
+        let _ = peer_names::sync(state, snapshot, names);
     }
     Ok(view)
 }
