@@ -79,6 +79,7 @@ fn integration(
         permissions: vec![permission],
         revision: [0; 32],
         configuration: Arc::new("unused".into()),
+        oauth: None,
     }
 }
 

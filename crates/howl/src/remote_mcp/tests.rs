@@ -222,6 +222,78 @@ async fn discovers_the_protected_resource_and_serves_stateless_scoped_tools() {
 }
 
 #[tokio::test]
+async fn oauth_discovery_is_loopback_only_and_uncertain_tokens_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let bind = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_addr = bind.local_addr().unwrap();
+    let absent_issuer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer_addr = absent_issuer.local_addr().unwrap();
+    drop(absent_issuer);
+    let secret = temp.path().join("introspection-secret");
+    std::fs::write(&secret, "isolated-test-introspection-secret").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let public = "https://howl.example.test/mcp";
+    let issuer = format!("https://{issuer_addr}");
+    let path = temp.path().join("mcp.json");
+    let mut config = json!({
+        "resource": public,
+        "oauth": {
+            "provider": {
+                "issuer": issuer,
+                "introspection_endpoint": format!("{issuer}/introspect"),
+                "client_id": "gateway",
+                "client_secret_file": secret
+            },
+            "grants": [{
+                "id": "bot",
+                "client_id": "mcp-client",
+                "subject": "owner",
+                "channels": [hex::encode(CHANNEL)],
+                "permissions": ["send"]
+            }]
+        }
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    let (app, allows_non_loopback) = router(path.clone(), Probe).await.unwrap();
+    assert!(!allows_non_loopback);
+    let task = tokio::spawn(async move { axum::serve(bind, app).await });
+    let client = Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{listener_addr}");
+    let metadata = client
+        .get(format!("{base}{DISCOVERY}"))
+        .send()
+        .await
+        .unwrap();
+    let metadata: Value = serde_json::from_str(&metadata.text().await.unwrap()).unwrap();
+    assert_eq!(metadata["resource"], public);
+    assert_eq!(metadata["authorization_servers"], json!([issuer]));
+    let not_authorized = client
+        .post(format!("{base}{ENDPOINT}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_authorized.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        not_authorized.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .contains(public.trim_end_matches(ENDPOINT))
+    );
+    let unavailable = client
+        .post(format!("{base}{ENDPOINT}"))
+        .header(header::HOST, "howl.example.test")
+        .bearer_auth(READ_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    config["grants"] = json!([grant("legacy", READ_TOKEN, u64::MAX, "read")]);
+    std::fs::write(&path, config.to_string()).unwrap();
+    assert!(load_config(&path).await.is_err());
+    task.abort();
+}
+
+#[tokio::test]
 async fn binds_legacy_sessions_to_a_single_active_credential() {
     let http = Http::start(100).await;
     let response = http.initialize(READ_TOKEN).send().await.unwrap();
