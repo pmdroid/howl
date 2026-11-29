@@ -89,6 +89,7 @@ impl Cli {
         })
         .await
         .unwrap();
+        login.stdout = Some(lines.into_inner().into_inner());
         (login, secret, fingerprint)
     }
 
