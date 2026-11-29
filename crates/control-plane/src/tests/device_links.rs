@@ -300,6 +300,17 @@ async fn team_invite_requires_the_target_github_account_and_owner_approval() {
         Owner::sign_in_as(&control, account + 1, Some("Teammate")),
         Owner::sign_in_as(&control, account + 2, Some("uninvited")),
     );
+    let session = success(
+        guest
+            .http
+            .get(format!("{}/api/session", server.url))
+            .header("cookie", &guest.cookie)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(session["github_login"], "Teammate");
     let invite = success(
         owner
             .http

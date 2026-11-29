@@ -132,6 +132,8 @@ async function refresh() {
     const response = await request("/api/session");
     if (response.status === 401) return;
     if (!response.ok) throw new Error("Could not verify your GitHub sign-in. Try again.");
+    const session = await response.json();
+    element("status").textContent = session.github_login ? "Signed in as @" + session.github_login : "Signed in with GitHub.";
     element("login").hidden = true;
     element("logout").hidden = false;
     element("link-choice").hidden = false;
