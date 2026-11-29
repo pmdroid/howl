@@ -1,6 +1,7 @@
 mod chatgpt;
 mod host;
 mod journal;
+mod local;
 mod reply;
 mod repository;
 mod repository_http;
@@ -9,6 +10,7 @@ mod v2;
 pub use chatgpt::ChatGptPlanAuth;
 use host::HostAgent;
 pub use host::{HostClaude, HostCodex, HostGrok, HostOpenCode};
+pub use local::{Approval, LocalControls, Models};
 use reply::TurnEvents;
 use repository::RepositoryEndpoint;
 use repository_http::RepositoryHttp;
@@ -390,6 +392,7 @@ impl ManagedSession {
             server: None,
             editable: false,
             work: false,
+            local: None,
         };
         Self::direct(
             root,
@@ -399,6 +402,22 @@ impl ManagedSession {
             pipes,
         )
         .await
+    }
+
+    pub async fn local_chat(
+        root: &Path,
+        cwd: PathBuf,
+        pipes: (ChildStdout, ChildStdin),
+        controls: LocalControls,
+    ) -> Result<Self> {
+        let workspace = HostWorkspace {
+            cwd,
+            server: None,
+            editable: false,
+            work: false,
+            local: Some(controls),
+        };
+        Self::direct(root, String::new(), [0; 32], Some(workspace), pipes).await
     }
 
     async fn direct(
@@ -745,6 +764,11 @@ impl ManagedSession {
         Ok(changes)
     }
 
+    pub async fn select_model(&self, model: String) -> Result<()> {
+        self.request(|reply| Command::SelectModel { model, reply })
+            .await
+    }
+
     pub async fn cancel(&self) -> Result<()> {
         self.request(Command::Cancel).await
     }
@@ -790,6 +814,10 @@ enum Command {
         reply: oneshot::Sender<Result<StopReason>>,
     },
     Cancel(oneshot::Sender<Result<()>>),
+    SelectModel {
+        model: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Restore {
         mode: Restore,
         reply: oneshot::Sender<Result<()>>,
@@ -820,6 +848,7 @@ struct HostWorkspace {
     work: bool,
     cwd: PathBuf,
     server: Option<McpServer>,
+    local: Option<LocalControls>,
 }
 
 async fn start_host_agent(
@@ -858,6 +887,7 @@ async fn start_host_agent(
         work,
         cwd: process.cwd.clone(),
         server: Some(server),
+        local: None,
     };
     Ok(HostSession {
         process,
@@ -1033,6 +1063,11 @@ async fn drive_v1(
     let host_workspace = workspace.is_some();
     let editable = workspace.as_ref().is_some_and(|work| work.editable);
     let work_tools = workspace.as_ref().is_some_and(|work| work.work);
+    let controls = workspace
+        .as_ref()
+        .and_then(|workspace| workspace.local.clone());
+    let approvals = controls.clone();
+    let model_updates = controls.clone();
     Client
         .v1()
         .on_receive_notification(
@@ -1040,6 +1075,13 @@ async fn drive_v1(
                 if notifications.borrow().remote_session.as_deref()
                     == Some(notification.session_id.0.as_ref())
                 {
+                    if let Some(controls) = &model_updates
+                        && let agent_client_protocol::v1::schema::SessionUpdate::ConfigOptionUpdate(
+                            update,
+                        ) = &notification.update
+                    {
+                        controls.update(update.config_options.clone());
+                    }
                     updates.send(Event::Update(Box::new(notification)));
                 }
                 Ok(())
@@ -1053,6 +1095,14 @@ async fn drive_v1(
                     state.phase == Phase::Active
                         && state.remote_session.as_deref() == Some(request.session_id.0.as_ref())
                 };
+                if let Some(approvals) = &approvals {
+                    let outcome = if in_turn {
+                        approvals.approve(&request).await
+                    } else {
+                        RequestPermissionOutcome::Cancelled
+                    };
+                    return responder.respond(RequestPermissionResponse::new(outcome));
+                }
                 let repository_read = host_workspace
                     && matches!(
                         request.tool_call.fields.name.as_deref(),
@@ -1136,6 +1186,7 @@ async fn drive_v1(
                                 &V1Session {
                                     connection: &connection,
                                     session,
+                                    controls,
                                 },
                                 &journal,
                                 &events,
@@ -1196,12 +1247,28 @@ async fn initialize_v1(
     };
     record_capabilities(journal, ProtocolVersion::V1, capabilities, restore)?;
     let session = if restore == Restore::Fresh {
+        let controls = workspace
+            .as_ref()
+            .and_then(|workspace| workspace.local.clone());
         let request = match workspace {
             Some(workspace) => NewSessionRequest::new(workspace.cwd)
                 .mcp_servers(workspace.server.into_iter().collect()),
             None => NewSessionRequest::new(WORKSPACE),
         };
-        call(connection.send_request(request)).await?.session_id
+        let opened = call(connection.send_request(request)).await?;
+        if let Some(controls) = controls {
+            controls.update(opened.config_options.unwrap_or_default());
+            if let Some(model) = &controls.preferred_model
+                && controls.models.borrow().as_ref().is_some_and(|models| {
+                    models.current != *model && models.choices.iter().any(|(id, _)| id == model)
+                })
+            {
+                controls
+                    .select(connection, &opened.session_id, model.clone())
+                    .await?;
+            }
+        }
+        opened.session_id
     } else {
         let state = journal.state();
         check_restore(restore, &state)?;
@@ -1263,6 +1330,10 @@ trait SessionWire: Sync {
     fn prompt(&self, text: String) -> impl Future<Output = Result<StopReason>> + Send;
     fn cancel(&self) -> Result<()>;
 
+    fn select_model(&self, _: String) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(Err(Error::Unsupported("model selection")))
+    }
+
     fn cancel_idle(&self) -> Result<()> {
         Err(Error::Idle)
     }
@@ -1274,6 +1345,7 @@ trait SessionWire: Sync {
 struct V1Session<'a> {
     connection: &'a ConnectionTo<Agent>,
     session: SessionId,
+    controls: Option<LocalControls>,
 }
 
 impl SessionWire for V1Session<'_> {
@@ -1290,6 +1362,14 @@ impl SessionWire for V1Session<'_> {
         self.connection
             .send_notification(CancelNotification::new(self.session.clone()))
             .map_err(|_| Error::Disconnected)
+    }
+
+    async fn select_model(&self, model: String) -> Result<()> {
+        let controls = self
+            .controls
+            .as_ref()
+            .ok_or(Error::Unsupported("model selection"))?;
+        controls.select(self.connection, &self.session, model).await
     }
 
     async fn restore(&self, mode: Restore) -> Result<()> {
@@ -1341,6 +1421,9 @@ async fn serve_session(
             }
             Command::Cancel(reply) => {
                 let _ = reply.send(wire.cancel_idle());
+            }
+            Command::SelectModel { model, reply } => {
+                let _ = reply.send(wire.select_model(model).await);
             }
             Command::Restore { mode, reply } => {
                 let result = match check_restore(mode, &journal.state()) {
@@ -1402,7 +1485,9 @@ async fn drive_turn(
             }
             request = requests.recv() => match request {
                 Some(Command::Prompt { reply, .. }) => { let _ = reply.send(Err(Error::Busy)); }
-                Some(Command::Restore { reply, .. }) => { let _ = reply.send(Err(Error::Busy)); }
+                Some(Command::Restore { reply, .. } | Command::SelectModel { reply, .. }) => {
+                    let _ = reply.send(Err(Error::Busy));
+                }
                 Some(Command::Close(reply)) => { let _ = reply.send(Err(Error::Busy)); }
                 Some(Command::Cancel(reply)) => {
                     if interruption == Interruption::None {
