@@ -137,7 +137,7 @@ async fn bridge(
                 let parsed = serde_json::from_str::<Value>(&line).ok();
                 if let Some(request) = parsed.filter(|request| {
                     request["jsonrpc"] == "2.0" && request["method"] == "tools/call"
-                        && matches!(request["params"]["name"].as_str(), Some("start_work" | "send_peer")) && !request["id"].is_null()
+                        && matches!(request["params"]["name"].as_str(), Some("start_work" | "send_peer" | "task_thread")) && !request["id"].is_null()
                 }) {
                     let active = phase.borrow().phase == Phase::Active;
                     let answer = if active {

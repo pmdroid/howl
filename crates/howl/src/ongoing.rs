@@ -642,13 +642,16 @@ where
                 Snapshot::from_repository(&conversation.repository, &conversation.revision)
                     .map_err(io::Error::other)?;
             let mut harness = (context.harness)()?;
-            if !channel_mode && (conversation.work || !conversation.peers.is_empty()) {
+            if (thread.origin.is_none() && conversation.channel_replies.is_some())
+                || (!channel_mode && (conversation.work || !conversation.peers.is_empty()))
+            {
                 harness = harness.with_work_tools(WorkTools::new(
                     context.state.clone(),
                     thread,
                     conversation,
                     &snapshot,
                     context.sending_peer.clone(),
+                    channel_mode,
                 ));
             }
             *session = Some(

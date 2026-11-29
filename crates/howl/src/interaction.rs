@@ -139,12 +139,40 @@ pub(crate) struct EventPage {
 
 impl From<ChannelEvent> for Event {
     fn from(event: ChannelEvent) -> Self {
+        let mut message = Message::from(event.message);
+        if event.recipient.is_none() && message.integration.is_none() && message.role.is_none() {
+            match crate::task_threads::Event::decode(&message.text) {
+                Some(crate::task_threads::Event::Open { text }) => {
+                    message.role = Some("task");
+                    message.text = format!("Task {}\n{text}", message.message);
+                }
+                Some(crate::task_threads::Event::Applied {
+                    task, action, text, ..
+                }) => {
+                    message.role = Some("task_update");
+                    use crate::task_threads::Action;
+                    let label = match action {
+                        Action::Claim => "claimed",
+                        Action::Renew => "lease renewed",
+                        Action::Progress => "progress",
+                        Action::Complete => "completed",
+                    };
+                    let header = format!("Task {} · {label}", &task[..10]);
+                    message.in_reply_to = Some(task);
+                    message.text = match text {
+                        Some(text) => format!("{header}\n{text}"),
+                        None => header,
+                    };
+                }
+                _ => {}
+            }
+        }
         Self {
             cursor: event.cursor,
             recipient: event
                 .recipient
                 .map(|recipient| hex::encode(recipient.device)),
-            message: event.message.into(),
+            message,
         }
     }
 }
