@@ -46,6 +46,7 @@ async function run() {
         const data = JSON.parse(prompt.split("\n").at(-1));
         const fixture = turns[data.human_instruction];
         assert.equal(fixture.agent, agent);
+        assert.deepEqual(data.recent_channel.map(message => message.text), ["Shared workflow channel context"]);
         assert.deepEqual(data.context_messages.map(message => ({
           author: message.body.author,
           text: message.body.text,

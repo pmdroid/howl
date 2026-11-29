@@ -12,6 +12,7 @@ use std::{
 use howl::{
     delivery::{Id, WakeJob},
     identity::{LocalIdentity, PeerTrust},
+    interaction::LocalInteraction,
     managed_acp::{Harness, HostClaude, HostCodex},
     node,
     observer::{ObserverProvider, Snapshot},
@@ -644,6 +645,17 @@ async fn exercise_workflow(input: TestWorkflow<'_>, harness: impl Fn(&str) -> Ha
             .unwrap()
             .is_none()
     );
+    let shared = LocalInteraction::new(&bob)
+        .post(channel, "Shared workflow channel context")
+        .await
+        .unwrap();
+    delivered(
+        &bob,
+        channel,
+        &format!("queued {}", shared.message),
+        alice_device,
+    )
+    .await;
 
     let provider = observer();
     let (architect_repo, architect_head) =
