@@ -694,17 +694,17 @@ impl DeliveryStore {
         tx.execute(
             "DELETE FROM recipients WHERE envelope IN (
                  SELECT id FROM outbox WHERE expires <> X'0000000000000000' AND expires <= ?1
-                     AND substr(frame, 2, 1) = ?2
+                     AND frame IS NOT NULL AND substr(frame, 2, 1) = ?2
              )",
             params![now.to_be_bytes(), activity],
         )?;
         tx.execute(
-            "DELETE FROM outbox WHERE expires <> X'0000000000000000' AND expires <= ?1
-                 AND substr(frame, 2, 1) = ?2",
+            "UPDATE outbox SET frame = NULL WHERE expires <> X'0000000000000000' AND expires <= ?1
+                 AND frame IS NOT NULL AND substr(frame, 2, 1) = ?2",
             params![now.to_be_bytes(), activity],
         )?;
         tx.execute(
-            "DELETE FROM inbox WHERE kind = 6 AND expires <= ?1
+            "UPDATE inbox SET frame = NULL WHERE kind = 6 AND expires <= ?1 AND frame IS NOT NULL
                  AND NOT EXISTS (SELECT 1 FROM conflicts WHERE inbox_id = inbox.id)",
             [now.to_be_bytes()],
         )?;

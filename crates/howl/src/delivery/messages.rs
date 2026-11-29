@@ -190,7 +190,7 @@ impl DeliveryStore {
         let expires = self.connection.query_row(
             "SELECT MAX(activity.expires) FROM inbox activity
                 JOIN channels c ON c.channel = ?1 AND c.epoch = activity.epoch
-                WHERE activity.kind = 6 AND substr(activity.stream, 1, 96) = ?2
+                WHERE activity.kind = 6 AND activity.frame IS NOT NULL AND substr(activity.stream, 1, 96) = ?2
                   AND activity.expires > ?3
                   AND EXISTS (
                       SELECT 1 FROM inbox sent JOIN channel_event_addresses e ON e.cursor = sent.id

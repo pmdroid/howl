@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     UNIQUE (stream, sequence)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS outbox_message ON outbox(substr(stream, 1, 96), message);
-CREATE INDEX IF NOT EXISTS outbox_expiring ON outbox(expires) WHERE expires <> X'0000000000000000';
+CREATE INDEX IF NOT EXISTS outbox_expiring_frame ON outbox(expires)
+    WHERE expires <> X'0000000000000000' AND frame IS NOT NULL;
 CREATE TABLE IF NOT EXISTS recipients (
     envelope INTEGER NOT NULL REFERENCES outbox(id),
     device BLOB NOT NULL,
@@ -67,7 +68,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS inbox_message ON inbox(substr(stream, 1, 96), 
 CREATE INDEX IF NOT EXISTS inbox_channel_events ON inbox(substr(stream, 1, 32), id)
     WHERE body IS NOT NULL AND kind IN (1, 3, 4);
 CREATE INDEX IF NOT EXISTS inbox_reply_activity ON inbox(substr(stream, 1, 96), expires) WHERE kind = 6;
-CREATE INDEX IF NOT EXISTS inbox_reply_activity_expiry ON inbox(expires) WHERE kind = 6;
+CREATE INDEX IF NOT EXISTS inbox_reply_activity_expiring_frame ON inbox(expires)
+    WHERE kind = 6 AND frame IS NOT NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS chat_search USING fts5(body);
 CREATE TABLE IF NOT EXISTS conflicts (
     inbox_id INTEGER NOT NULL REFERENCES inbox(id),
