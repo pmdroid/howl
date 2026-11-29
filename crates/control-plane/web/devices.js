@@ -7,21 +7,26 @@ let mailboxEnabled = false;
 const linkPage = location.pathname === "/link";
 const secretKey = "howl.deviceLink";
 const boundKey = "howl.deviceLinkStarted";
+const teamKey = "howl.deviceLinkTeam";
 let linkSecret;
 let linkBound = false;
+let teamLink = false;
 
 function showTeamForm(show) {
   element("join-paths").hidden = show;
   element("join-team-form").hidden = !show;
+  element("back-to-join").hidden = teamLink;
   if (!show) element("join-code").value = "";
 }
 
 function clearLink() {
   sessionStorage.removeItem(secretKey);
   sessionStorage.removeItem(boundKey);
+  sessionStorage.removeItem(teamKey);
   sessionStorage.removeItem(resumeKey);
   linkSecret = null;
   linkBound = false;
+  teamLink = false;
   showTeamForm(false);
 }
 
@@ -43,12 +48,17 @@ function prepareLink() {
   if (location.hash) {
     history.replaceState(null, "", "/link");
     clearLink();
-    if (/^[0-9a-f]{64}$/.test(fragment)) sessionStorage.setItem(secretKey, fragment);
+    const match = /^(team\.)?([0-9a-f]{64})$/.exec(fragment);
+    if (match) {
+      sessionStorage.setItem(secretKey, match[2]);
+      if (match[1]) sessionStorage.setItem(teamKey, "1");
+    }
   }
   linkSecret = sessionStorage.getItem(secretKey);
   linkBound = sessionStorage.getItem(boundKey) === "1";
+  teamLink = sessionStorage.getItem(teamKey) === "1";
   document.title = "Connect a device · Howl";
-  document.querySelector("h1").textContent = "Connect a device";
+  document.querySelector("h1").textContent = teamLink ? "Join a team" : "Connect a device";
   document.querySelector("#login p").textContent = "Sign in with your GitHub account to connect this device.";
   document.querySelector("#requests h2").textContent = "Requesting device";
   element("members").hidden = true;
@@ -133,7 +143,8 @@ async function refresh() {
     if (response.status === 401) return;
     if (!response.ok) throw new Error("Could not verify your GitHub sign-in. Try again.");
     const session = await response.json();
-    element("status").textContent = session.github_login ? "Signed in as @" + session.github_login : "Signed in with GitHub.";
+    element("link-account").textContent = session.github_login ? "Signed in as @" + session.github_login : "Signed in with GitHub.";
+    if (teamLink) showTeamForm(true);
     element("login").hidden = true;
     element("logout").hidden = false;
     element("link-choice").hidden = false;
