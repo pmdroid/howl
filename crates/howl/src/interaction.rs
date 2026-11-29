@@ -14,6 +14,17 @@ use crate::{
 
 pub(crate) const SKILL_ATTACHMENTS: &str = "\n\n---\n\nAttached skill instructions\n\n";
 pub(crate) const SKILL_HEADING: &str = "### $";
+const CHAT_REPLY: &str = ":howl-reply/v1 ";
+
+pub(crate) fn chat_reply(text: &str) -> Option<(&str, &str)> {
+    let (parent, message) = text.strip_prefix(CHAT_REPLY)?.split_once('\n')?;
+    (parent.len() == 64
+        && parent
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && !message.trim().is_empty())
+    .then_some((parent, message))
+}
 
 pub(crate) fn chat_without_skills(text: &str) -> &str {
     let Some((message, appendix)) = text.split_once(SKILL_ATTACHMENTS) else {
@@ -91,7 +102,14 @@ impl From<ChannelMessage> for Message {
             context_digest: None,
         };
         message.text = match item.body {
-            Body::Chat(text) => text,
+            Body::Chat(text) => {
+                if let Some((parent, message_text)) = chat_reply(&text) {
+                    message.in_reply_to = Some(parent.to_owned());
+                    message_text.to_owned()
+                } else {
+                    text
+                }
+            }
             Body::AgentReply(reply) => {
                 message.role = Some("agent");
                 message.agent = Some(hex::encode(reply.agent));
@@ -348,6 +366,27 @@ impl<'a> LocalInteraction<'a> {
         after: u64,
         limit: usize,
     ) -> io::Result<EventPage> {
+        self.scoped_event_page(channel, peer, after, limit, false)
+    }
+
+    pub(crate) fn chat_event_page(
+        &self,
+        channel: Id,
+        peer: Option<Id>,
+        after: u64,
+        limit: usize,
+    ) -> io::Result<EventPage> {
+        self.scoped_event_page(channel, peer, after, limit, peer.is_none())
+    }
+
+    fn scoped_event_page(
+        &self,
+        channel: Id,
+        peer: Option<Id>,
+        after: u64,
+        limit: usize,
+        public_only: bool,
+    ) -> io::Result<EventPage> {
         self.require_enrolled()?;
         let (delivery, direct) = if let Some(peer) = peer {
             let (delivery, local, peer) = self.direct_delivery(channel, peer)?;
@@ -357,7 +396,7 @@ impl<'a> LocalInteraction<'a> {
             (self.history_delivery(channel)?.0, None)
         };
         let page = delivery
-            .event_page(channel, direct, after, limit)
+            .event_page(channel, direct, after, limit, public_only)
             .map_err(io::Error::other)?;
         let reply_activity_until = if let Some((_, peer)) = direct {
             delivery
@@ -412,6 +451,33 @@ impl<'a> LocalInteraction<'a> {
 
     pub async fn post(&self, channel: Id, text: &str) -> io::Result<Receipt> {
         receipt(node::send_channel(self.state, channel, text).await?)
+    }
+
+    pub(crate) async fn reply(
+        &self,
+        channel: Id,
+        peer: Option<Id>,
+        cursor: u64,
+        parent: Id,
+        text: &str,
+    ) -> io::Result<Receipt> {
+        let parent = hex::encode(parent);
+        let page = self.chat_event_page(channel, peer, cursor.saturating_sub(1), 1)?;
+        if !page
+            .events
+            .first()
+            .is_some_and(|event| event.cursor == cursor && event.message.message == parent)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "The thread is unavailable in this conversation.",
+            ));
+        }
+        let message = format!("{CHAT_REPLY}{parent}\n{text}");
+        match peer {
+            Some(peer) => self.send(channel, peer, "-", &message).await,
+            None => self.post(channel, &message).await,
+        }
     }
 
     pub async fn wake(&self, wake: Wake<'_>) -> io::Result<Receipt> {

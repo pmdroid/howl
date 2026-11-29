@@ -313,6 +313,116 @@ async fn paired_web_sessions_send_search_inspect_and_wake_through_two_nodes() {
 }
 
 #[tokio::test]
+async fn enrolled_chat_separates_direct_messages_and_uses_shared_tasks() {
+    use ed25519_dalek::SigningKey;
+    use howl::{enrollment::hosted, identity::LocalIdentity, node, task_threads};
+
+    let directory = tempfile::tempdir().unwrap();
+    let alice_state = directory.path().join("alice");
+    let bob_state = directory.path().join("bob");
+    let signer = SigningKey::from_bytes(&[41; 32]);
+    let mut network = hosted::Network::account_owned(
+        &SigningKey::from_bytes(&[42; 32]),
+        &SigningKey::from_bytes(&[43; 32]),
+        &signer,
+    )
+    .unwrap();
+    let channel = [44; 32];
+    for state in [&alice_state, &bob_state] {
+        let candidate = hosted::candidate(state, &network.authority, &network.designation).unwrap();
+        network = network.admit(channel, &signer, &candidate).unwrap();
+    }
+    for state in [&alice_state, &bob_state] {
+        hosted::apply(state, channel, &network).unwrap();
+    }
+    let (_alice_node, _) = start(&alice_state, &["mesh", "run"], "Ready ");
+    let (_bob_node, lines) = start(&bob_state, &["mesh", "run"], "Ready ");
+    let route = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("Listening "))
+        .unwrap();
+    let bob_hint = node::export_hint(&bob_state, route.parse().unwrap()).unwrap();
+    node::import_hint(&alice_state, &bob_hint).unwrap();
+    let bob = hex::encode(
+        LocalIdentity::load_or_create(&bob_state)
+            .unwrap()
+            .certificate()
+            .device_id(),
+    );
+    let (_web, browser) = Browser::start(&alice_state);
+    let channel_id = hex::encode(channel);
+    let overview = browser.api(json!({"action": "chat_overview"})).await;
+    assert_eq!(overview["channels"][0]["id"], channel_id);
+    assert_eq!(overview["channels"][0]["peers"][0]["id"], bob);
+    let direct = browser.api(json!({"action":"chat_send", "channel":channel_id, "peer":bob, "text":"Private question"})).await;
+    let public = browser
+        .api(json!({"action":"chat_send", "channel":channel_id, "text":"Channel question"}))
+        .await;
+    let channel_chat = browser
+        .api(json!({"action":"chat_events", "channel":channel_id, "after":0}))
+        .await;
+    let direct_chat = browser
+        .api(json!({"action":"chat_events", "channel":channel_id, "peer":bob, "after":0}))
+        .await;
+    assert_eq!(channel_chat["events"].as_array().unwrap().len(), 1);
+    assert_eq!(channel_chat["events"][0]["message"], public["message"]);
+    assert_eq!(direct_chat["events"].as_array().unwrap().len(), 1);
+    assert_eq!(direct_chat["events"][0]["message"], direct["message"]);
+    let misrouted = browser
+        .request(json!({
+            "action": "chat_reply", "channel": channel_id, "parent": direct["message"],
+            "cursor": direct_chat["events"][0]["cursor"], "text": "Keep this private"
+        }))
+        .header(header::ORIGIN, &browser.origin)
+        .bearer_auth(&browser.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(misrouted.status(), StatusCode::NOT_FOUND);
+    let reply = browser
+        .api(json!({
+            "action": "chat_reply", "channel": channel_id, "peer": bob, "parent": direct["message"],
+            "cursor": direct_chat["events"][0]["cursor"], "text": "Keep this private"
+        }))
+        .await;
+    let direct_replies = browser
+        .api(json!({
+            "action": "chat_events", "channel": channel_id, "peer": bob, "after": direct_chat["cursor"]
+        }))
+        .await;
+    assert_eq!(direct_replies["events"][0]["message"], reply["message"]);
+    assert_eq!(
+        direct_replies["events"][0]["in_reply_to"],
+        direct["message"]
+    );
+    assert_eq!(direct_replies["events"][0]["text"], "Keep this private");
+    let channel_replies = browser
+        .api(
+            json!({"action":"chat_events", "channel": channel_id, "after": channel_chat["cursor"]}),
+        )
+        .await;
+    assert_eq!(channel_replies["events"], json!([]));
+    let opened = browser
+        .api(json!({"action":"create_task", "channel":channel_id, "text":"Verify a task"}))
+        .await;
+    let list = browser.api(json!({"action":"open_tasks"})).await;
+    assert_eq!(list["channels"][0]["tasks"][0]["task"], opened["task"]);
+    let task = opened["task"].as_str().unwrap();
+    let cli = task_threads::execute(
+        &alice_state,
+        channel,
+        task_threads::Command::Read { task: task.into() },
+    )
+    .await
+    .unwrap();
+    let web = browser
+        .api(json!({"action":"task_thread", "channel":channel_id, "task":task}))
+        .await;
+    assert_eq!(web, cli);
+    assert_eq!(web["thread"]["text"], "Verify a task");
+}
+
+#[tokio::test]
 async fn https_approval_origin_serves_only_device_actions() {
     let directory = tempfile::tempdir().unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
@@ -360,6 +470,8 @@ async fn https_approval_origin_serves_only_device_actions() {
     );
     for (action, host, origin) in [
         ("overview", host, origin),
+        ("chat_overview", host, origin),
+        ("open_tasks", host, origin),
         ("device_requests", "wrong.example.test", origin),
         ("device_requests", host, "https://wrong.example.test"),
     ] {

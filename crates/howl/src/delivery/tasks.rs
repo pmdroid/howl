@@ -143,18 +143,32 @@ impl DeliveryStore {
         Ok(pending)
     }
 
-    pub(crate) fn list_tasks(&self, channel: Id, epoch: u64, now: u64) -> Result<Vec<Value>> {
+    pub(crate) fn list_tasks(
+        &self,
+        channel: Id,
+        epoch: u64,
+        now: u64,
+        open: bool,
+    ) -> Result<Vec<Value>> {
         let mut statement = self.connection.prepare(
             "SELECT t.task FROM channel_tasks t JOIN inbox i ON i.id = t.cursor
              WHERE t.kind = 0 AND substr(i.stream, 1, 32) = ?1 AND i.epoch = ?2 AND i.body IS NOT NULL
-             ORDER BY t.cursor DESC LIMIT 32",
+             ORDER BY t.cursor DESC",
         )?;
-        statement
-            .query_map(params![channel, epoch.to_be_bytes()], |row| {
-                row.get::<_, Id>(0)
-            })?
-            .map(|task| self.task_summary(&self.task_root(channel, epoch, task?)?, now))
-            .collect()
+        let mut tasks = Vec::new();
+        let roots = statement.query_map(params![channel, epoch.to_be_bytes()], |row| {
+            row.get::<_, Id>(0)
+        })?;
+        for task in roots {
+            let summary = self.task_summary(&self.task_root(channel, epoch, task?)?, now)?;
+            if !open || summary["state"]["status"] != "completed" {
+                tasks.push(summary);
+                if tasks.len() == 32 {
+                    break;
+                }
+            }
+        }
+        Ok(tasks)
     }
 
     fn task_summary(&self, root: &Root, now: u64) -> Result<Value> {

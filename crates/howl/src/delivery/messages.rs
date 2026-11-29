@@ -114,15 +114,30 @@ impl DeliveryStore {
         after: u64,
         limit: usize,
     ) -> Result<Vec<ChannelEvent>> {
+        self.channel_events_scoped(channel, after, limit, false)
+    }
+
+    fn channel_events_scoped(
+        &self,
+        channel: Id,
+        after: u64,
+        limit: usize,
+        public_only: bool,
+    ) -> Result<Vec<ChannelEvent>> {
         let Ok(after) = i64::try_from(after) else {
             return Ok(Vec::new());
         };
         let mut statement = self.connection.prepare(&format!(
             "SELECT {MESSAGE_FIELDS}, i.id AS cursor, e.recipient {MESSAGES}
-             AND i.kind IN (1, 2, 3, 4) AND i.id > ?2 ORDER BY i.id LIMIT ?3"
+             AND i.kind IN (1, 2, 3, 4) AND i.id > ?2
+             AND (NOT ?4 OR (e.cursor IS NOT NULL AND e.recipient IS NULL))
+             ORDER BY i.id LIMIT ?3"
         ))?;
         Ok(statement
-            .query_map(params![channel, after, limit.min(256) as u32], read_event)?
+            .query_map(
+                params![channel, after, limit.min(256) as u32, public_only],
+                read_event,
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -174,12 +189,13 @@ impl DeliveryStore {
         direct: Option<(Device, Device)>,
         after: u64,
         limit: usize,
+        public_only: bool,
     ) -> Result<ChannelEventPage> {
         let tx = self.connection.unchecked_transaction()?;
         let limit = limit.clamp(1, 255);
         let mut events = match direct {
             Some((local, peer)) => self.direct_events(channel, local, peer, after, limit + 1)?,
-            None => self.channel_events(channel, after, limit + 1)?,
+            None => self.channel_events_scoped(channel, after, limit + 1, public_only)?,
         };
         let more = events.len() > limit;
         events.truncate(limit);
@@ -195,9 +211,10 @@ impl DeliveryStore {
                 "SELECT MAX(i.id) FROM inbox i LEFT JOIN channel_event_addresses e ON e.cursor = i.id
                  WHERE substr(i.stream, 1, 32) = ?1 AND i.body IS NULL AND i.kind IN (1, 2, 3, 4)
                  AND i.id > ?2 AND i.id <= ?3
+                 AND (NOT ?6 OR (e.cursor IS NOT NULL AND e.recipient IS NULL))
                  AND (?4 IS NULL OR (e.outbound = 1 AND e.recipient = ?4)
                     OR (e.outbound = 0 AND e.recipient = ?5 AND substr(i.stream, 33, 64) = ?4))",
-                params![channel, after, upper, peer, local],
+                params![channel, after, upper, peer, local, public_only],
                 |row| row.get::<_, Option<i64>>(0),
             )?
             .and_then(|id| u64::try_from(id).ok())
