@@ -1,9 +1,9 @@
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
 use ed25519_dalek::Signer;
 use howl_envelope::{
-    AgentReply, AgentRole, AuthorizedSender, Body, DeviceAddress, Error, MAX_FRAME_SIZE,
+    AgentReply, AgentRole, AuthorizedSender, Body, DeviceAddress, Error, Intent, MAX_FRAME_SIZE,
     ReceivePolicy, Recipient, RecipientSecret, Routing, SigningKey,
-    inspect_single_recipient_unverified, inspect_unverified, open, seal,
+    inspect_single_recipient_unverified, inspect_unverified, open, seal, seal_file_chunk,
 };
 use hpke::{Kem, Serializable, kem::X25519HkdfSha256};
 use serde_json::Value;
@@ -208,6 +208,40 @@ fn authenticates_every_recipient_and_the_expected_channel_epoch() {
     assert_eq!(inspect_unverified(&duplicate), Err(Error::Encoding));
     assert_eq!(
         seal(routing, Body::Chat("hello"), &signer, &[recipients[0]; 2]),
+        Err(Error::Encoding)
+    );
+}
+
+#[test]
+fn file_chunks_preserve_audience_and_ciphertext() {
+    let signer = SigningKey::from_bytes(&[12; 32]);
+    let local = RecipientSecret::from_bytes(address(1), &[45; 32]).unwrap();
+    let other = RecipientSecret::from_bytes(address(2), &[46; 32]).unwrap();
+    let recipients = [local.public_recipient(), other.public_recipient()];
+    let routing = chat_routing();
+    let text = "an authenticated attachment chunk";
+    let policy = policy(routing, signer.verifying_key().to_bytes(), &recipients, 1);
+    for (public, intent, recipient) in [
+        (false, Intent::FileChunk, Some(address(1))),
+        (true, Intent::ChannelFileChunk, None),
+    ] {
+        let encrypted = seal_file_chunk(routing, text, &signer, &recipients[..1], public).unwrap();
+        assert_eq!(
+            inspect_single_recipient_unverified(&encrypted),
+            Ok(recipient)
+        );
+        assert!(
+            !encrypted
+                .windows(text.len())
+                .any(|bytes| bytes == text.as_bytes())
+        );
+        let opened = open(&encrypted, &policy, &local).unwrap();
+        assert_eq!(opened.metadata.intent, intent);
+        assert_eq!(opened.body, Body::Chat(text.to_owned()));
+        assert_eq!(open(&encrypted, &policy, &other), Err(Error::Unauthorized));
+    }
+    assert_eq!(
+        seal_file_chunk(routing, text, &signer, &recipients, false),
         Err(Error::Encoding)
     );
 }
