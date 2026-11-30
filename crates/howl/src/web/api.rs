@@ -67,6 +67,9 @@ pub(super) enum Command {
         text: String,
     },
     OpenTasks,
+    ChannelTasks {
+        channel: String,
+    },
     TaskThread {
         channel: String,
         task: String,
@@ -74,6 +77,13 @@ pub(super) enum Command {
     CreateTask {
         channel: String,
         text: String,
+        #[serde(default)]
+        needs: Vec<String>,
+        pickup: Option<String>,
+    },
+    RetryTask {
+        channel: String,
+        task: String,
     },
     DeviceRequests,
     ApproveDevice {
@@ -239,6 +249,9 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
             }
             return Ok(json!({"channels": channels}));
         }
+        Command::ChannelTasks { channel } => {
+            return task_threads::execute(state, id(&channel)?, task_threads::Command::List).await;
+        }
         Command::TaskThread { channel, task } => {
             return task_threads::execute(
                 state,
@@ -247,11 +260,28 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
             )
             .await;
         }
-        Command::CreateTask { channel, text } => {
+        Command::CreateTask {
+            channel,
+            text,
+            needs,
+            pickup,
+        } => {
             return task_threads::execute(
                 state,
                 id(&channel)?,
-                task_threads::Command::Create { text },
+                task_threads::Command::Create {
+                    text,
+                    needs,
+                    pickup,
+                },
+            )
+            .await;
+        }
+        Command::RetryTask { channel, task } => {
+            return task_threads::execute(
+                state,
+                id(&channel)?,
+                task_threads::Command::Retry { task },
             )
             .await;
         }
@@ -483,8 +513,10 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         | Command::ChatRename { .. }
         | Command::ChatSetResponder { .. }
         | Command::OpenTasks
+        | Command::ChannelTasks { .. }
         | Command::TaskThread { .. }
         | Command::CreateTask { .. }
+        | Command::RetryTask { .. }
         | Command::DeviceRequests
         | Command::ApproveDevice { .. }
         | Command::DenyDevice { .. } => Err(io::Error::other("Invalid local command")),

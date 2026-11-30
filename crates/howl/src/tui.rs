@@ -1035,7 +1035,11 @@ impl Action {
                 let answer = crate::task_threads::execute(
                     &state,
                     channel,
-                    crate::task_threads::Command::Create { text },
+                    crate::task_threads::Command::Create {
+                        text,
+                        needs: Vec::new(),
+                        pickup: None,
+                    },
                 )
                 .await?;
                 let task = answer["task"]

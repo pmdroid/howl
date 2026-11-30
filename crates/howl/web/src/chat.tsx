@@ -13,8 +13,8 @@ type Overview = { device: string; enrolled: boolean; channels: Channel[]; invite
 type Message = { channel: string; cursor: number; message: string; sender: string; text: string; time: number; role: string | null; in_reply_to?: string; integration?: string; responder?: string };
 type ReplyActivity = { message: string; device: string };
 type Page = { events: Omit<Message, "channel">[]; cursor: number; reply_activity_until: number | null; channel_reply_activity?: ReplyActivity[]; gap: boolean; more: boolean };
-type TaskState = { status: "ready" } | { status: "claimed"; holder: string; expires_at: number } | { status: "completed"; holder: string };
-type Task = { task: string; owner: string; text: string; state: TaskState; ready: boolean };
+type TaskState = { status: "ready" } | { status: "claimed"; holder: string; expires_at: number } | { status: "completed" | "failed"; holder: string };
+type Task = { task: string; owner: string; text: string; state: TaskState; ready: boolean; needs?: string[]; waiting_for?: string[]; pickup?: string | null };
 type Update = { action: string; actor: string; request: string; text: string | null };
 type TaskThread = Task & { updates: Update[] };
 type TaskGroup = { channel: string; tasks: Task[] };
@@ -100,20 +100,23 @@ function Text({ text }: { text: string }) {
           : /^https?:\/\//.test(part) ? <a key={offset} href={part} target="_blank" rel="noreferrer">{part}</a> : part)}</span>)}</div>;
 }
 
-function Composer({ destination, canCreate, reply, send }: { destination: string; canCreate: boolean; reply?: boolean; send: (text: string, task: boolean) => Promise<void> }) {
+function Composer({ destination, taskChannel, api, reply, send }: { destination: string; taskChannel?: string; api: Api; reply?: boolean; send: (text: string, task?: { needs: string[] }) => Promise<void> }) {
   const [value, setValue] = useState("");
   const [task, setTask] = useState(false);
+  const [needs, setNeeds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const prerequisites = usePoll(() => api<{ tasks: Task[] }>("channel_tasks", { channel: taskChannel }), task && taskChannel || "", 4000);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !value.trim()) return;
     setBusy(true);
     setError("");
     try {
-      await send(value.trim(), task);
+      await send(value.trim(), task ? { needs } : undefined);
       setValue("");
       setTask(false);
+      setNeeds([]);
     } catch (reason) {
       setError(problem(reason));
     } finally {
@@ -131,8 +134,20 @@ function Composer({ destination, canCreate, reply, send }: { destination: string
           event.currentTarget.form?.requestSubmit();
         }
       }} /></div>
+    {task && <div className="chat-task-options">
+      {prerequisites?.data?.tasks.length ? <label>Depends on
+        <select value="" disabled={busy || needs.length === 8} onChange={event => setNeeds([...needs, event.target.value])}>
+          <option value="" disabled>Add a prerequisite</option>
+          {prerequisites.data.tasks.filter(item => !needs.includes(item.task)).map(item => <option key={item.task} value={item.task}>{item.text.split("\n")[0].slice(0, 88)}</option>)}
+        </select>
+      </label> : null}
+      {prerequisites?.error && <p className="chat-error" role="alert">{prerequisites.error}</p>}
+      {needs.map(id => <Button type="button" key={id} variant="outline" size="sm" disabled={busy} onClick={() => setNeeds(needs.filter(item => item !== id))}>
+        Remove {prerequisites?.data?.tasks.find(item => item.task === id)?.text.split("\n")[0].slice(0, 42) ?? short(id)}
+      </Button>)}
+    </div>}
     <div className="chat-compose-actions">
-      {canCreate && <Button type="button" variant="outline" className="chat-compose-mode" aria-pressed={task} disabled={busy} onClick={() => setTask(!task)}>{task ? "Write a message" : "New task"}</Button>}
+      {taskChannel && <Button type="button" variant="outline" className="chat-compose-mode" aria-pressed={task} disabled={busy} onClick={() => setTask(!task)}>{task ? "Write a message" : "New task"}</Button>}
       <span className="chat-shortcut"><kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for a new line</span>
       <Button type="submit" disabled={busy || !value.trim()}>{busy ? "Sending…" : task ? "Create task" : reply ? "Reply" : "Send"}</Button>
     </div>
@@ -140,7 +155,7 @@ function Composer({ destination, canCreate, reply, send }: { destination: string
 }
 
 function TaskStatus({ task }: { task: Task }) {
-  const state = task.state.status === "completed" ? "Done" : task.ready ? "Ready" : "Claimed";
+  const state = task.state.status === "completed" ? "Done" : task.state.status === "failed" ? "Failed" : task.waiting_for?.length ? "Blocked" : task.ready ? "Ready" : "Claimed";
   return <Badge variant="outline" className="chat-state" data-state={state}>{state}</Badge>;
 }
 
@@ -251,6 +266,7 @@ export function Chat({ api }: { api: Api }) {
   const [showTasks, setShowTasks] = useState(false);
   const [activity, setActivity] = useState(true);
   const [pane, setPane] = useState<Pane>();
+  const [retry, setRetry] = useState<{ id: string; error?: string }>();
   const [nav, setNav] = useState(false);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -442,9 +458,9 @@ export function Chat({ api }: { api: Api }) {
           <div ref={end} />
         </div>
         {activity && <label className="chat-channel-picker">Post to <select value={channel.id} onChange={event => setChannel(event.target.value)}>{channels.map(item => <option value={item.id} key={item.id}>{channelTitle(item.id)}</option>)}</select></label>}
-        <Composer key={`${channel.id}/${activity ? "activity" : peer?.id ?? ""}`} destination={destination} canCreate={!peer} send={async (text, createTask) => {
+        <Composer key={`${channel.id}/${activity ? "activity" : peer?.id ?? ""}`} destination={destination} api={api} taskChannel={peer ? undefined : channel.id} send={async (text, createTask) => {
           if (createTask) {
-            const result = await api<{ task: string }>("create_task", { channel: channel.id, text });
+            const result = await api<{ task: string }>("create_task", { channel: channel.id, text, ...createTask });
             setPane({ kind: "task", id: result.task, channel: channel.id });
           } else {
             await api("chat_send", { channel: channel.id, peer: peer?.id, text });
@@ -461,9 +477,19 @@ export function Chat({ api }: { api: Api }) {
         {pane.kind === "task" ? task ? <>
           <div className="chat-task-meta"><TaskStatus task={task} /><span>Opened by {name(task.owner)}</span></div>
           <Text text={task.text} />
+          {!!task.needs?.length && <div className="chat-task-options"><span>{task.waiting_for?.length ? "Waiting for" : "Depends on"}</span>{(task.waiting_for?.length ? task.waiting_for : task.needs).map(id => <Button key={id} type="button" variant="outline" size="sm" onClick={() => setPane({ ...pane, id })}>Task {short(id)}</Button>)}</div>}
+          {task.state.status === "failed" && task.owner === device && <Button type="button" variant="outline" size="sm" disabled={retry?.id === task.task && !retry.error} onClick={async () => {
+            setRetry({ id: task.task });
+            try {
+              const result = await api<{ outcome?: { event: string; reason?: string } }>("retry_task", { channel: pane.channel, task: task.task });
+              if (result.outcome?.event === "rejected") throw new Error(result.outcome.reason);
+              setRetry(undefined);
+            } catch (reason) { setRetry({ id: task.task, error: problem(reason) }); }
+          }}>Retry task</Button>}
+          {retry?.id === task.task && retry.error && <p className="chat-error" role="alert">{retry.error}</p>}
           {task.state.status === "claimed" && !task.ready && <p className="chat-meta">{name(task.state.holder)} · Lease until {time(task.state.expires_at)}</p>}
           {task.updates.map(update => <article className="chat-update" key={update.request}>
-            <strong>{name(update.actor)}</strong> <span>{({ claim: "claimed", renew: "renewed the lease", progress: "posted progress", complete: "completed" } as Record<string, string>)[update.action]}</span>
+            <strong>{name(update.actor)}</strong> <span>{({ claim: "claimed", renew: "renewed the lease", progress: "posted progress", complete: "completed", fail: "failed", retry: "reopened" } as Record<string, string>)[update.action]}</span>
             {update.text && <Text text={update.text} />}
           </article>)}
         </> : <p className={thread?.error ? "chat-error" : "chat-empty"}>{thread?.error ?? "Opening task…"}</p> :
@@ -472,7 +498,7 @@ export function Chat({ api }: { api: Api }) {
             {activityFor(message)}
           </article>) : <p className="chat-empty">No recent messages in this thread.</p>}
       </div>
-      {pane.kind === "message" && <Composer key={pane.root.message} destination="thread" canCreate={false} reply send={async text => {
+      {pane.kind === "message" && <Composer key={pane.root.message} destination="thread" api={api} reply send={async text => {
         await api("chat_reply", { channel: pane.root.channel, peer: pane.peer, cursor: pane.root.cursor, parent: pane.root.message, text });
       }} />}
     </aside>}
