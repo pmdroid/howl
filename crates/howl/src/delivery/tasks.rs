@@ -1,4 +1,4 @@
-use std::io;
+use std::{collections::HashMap, io};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -37,6 +37,13 @@ pub(crate) struct Pending {
     pub body: String,
 }
 
+pub(crate) struct Pickup {
+    pub task: Id,
+    pub owner: Id,
+    pub text: String,
+    pub prerequisites: Vec<Value>,
+}
+
 pub(super) fn record(connection: &Connection, cursor: i64, message: Id, text: &str) -> Result<()> {
     let Some(event) = Event::decode(text) else {
         return Ok(());
@@ -55,6 +62,61 @@ fn decode(body: &str) -> Result<Event> {
 }
 
 impl DeliveryStore {
+    pub(crate) fn next_task_pickup(
+        &self,
+        channel: Id,
+        epoch: u64,
+        now: u64,
+        owners: &[Id],
+        retry_after: &HashMap<Id, u64>,
+    ) -> Result<Option<Pickup>> {
+        let mut statement = self.connection.prepare(
+            "SELECT t.task, substr(i.stream, 65, 32) FROM channel_tasks t JOIN inbox i ON i.id = t.cursor
+             WHERE t.kind = 0 AND substr(i.stream, 1, 32) = ?1 AND i.epoch = ?2 AND i.body IS NOT NULL
+             ORDER BY t.cursor",
+        )?;
+        let roots = statement.query_map(params![channel, epoch.to_be_bytes()], |row| {
+            Ok((row.get::<_, Id>(0)?, row.get::<_, Id>(1)?))
+        })?;
+        for row in roots {
+            let (task, owner) = row?;
+            if !owners.contains(&owner) || retry_after.get(&task).is_some_and(|retry| *retry > now)
+            {
+                continue;
+            }
+            let root = self.task_root(channel, epoch, task)?;
+            if root.pickup.is_none() || !root.permits_claim(&self.local.device) {
+                continue;
+            }
+            match self.task_status(&root) {
+                Ok(Status::Ready) => {}
+                Ok(Status::Claimed { expires_at, .. }) if expires_at <= now => {}
+                Ok(_) => continue,
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+            if !self.task_unmet_needs(&root)?.is_empty() {
+                continue;
+            }
+            let mut prerequisites = Vec::new();
+            for id in &root.needs {
+                let prerequisite = self.task_root(channel, epoch, *id)?;
+                let thread = self.task_thread(&prerequisite, now)?;
+                let result = thread["updates"]
+                    .as_array()
+                    .and_then(|updates| updates.last());
+                prerequisites.push(json!({"task": hex::encode(id), "brief": prerequisite.text, "result": result.and_then(|update| update["text"].as_str())}));
+            }
+            return Ok(Some(Pickup {
+                task,
+                owner,
+                text: root.text,
+                prerequisites,
+            }));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn task_root(&self, channel: Id, epoch: u64, task: Id) -> Result<Root> {
         let record = self.connection.query_row(
             "SELECT substr(i.stream, 33, 64), i.body FROM channel_tasks t JOIN inbox i ON i.id = t.cursor

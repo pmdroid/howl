@@ -175,6 +175,10 @@ Agents can call `task_thread` with `list` or `read` to discover work, then use `
 
 In the web task composer, choose **Depends on** to select prerequisites in the same channel. When creating a task through the CLI or `task_thread`, pass their full task IDs as a `needs` array. A task becomes claimable after all its prerequisites complete. Use `fail` with the lease and a reason if the work cannot finish. The device that opened a failed task can select **Retry task** in its thread or send a `retry` command with its task ID.
 
+To enable automatic pickup, add `"task_pickup_from": ["TASK_AUTHOR_DEVICE_ID"]` to a channel conversation in the agent's `conversations.json` and restart `howl agent serve`. List the device IDs that may start work in that agent's configured local checkout. Howl uses the same installed local ACP commands as the TUI. The agent's normal tool permissions apply. An unattended session declines tools that require an interactive approval.
+
+In the web task composer, set **Pickup** to **Any enabled agent** or choose a specific device. Through the CLI or `task_thread`, set `pickup` to `"any"` or a full agent device ID. An available agent claims the task, runs a fresh local session, renews its lease, and posts the result to the encrypted task thread. Give each agent its own checkout when it needs to edit in parallel with others.
+
 The CLI accepts the same commands as JSON over standard input. For example, use `printf '%s\n' '{"action":"list"}' | howl tasks "$HOWL_STATE" "$HOWL_CHANNEL"`. Choose `{"action":"read","task":"TASK_ID"}` for the task and its updates.
 
 ### Share a thread with an agent

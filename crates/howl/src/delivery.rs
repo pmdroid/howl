@@ -8,6 +8,7 @@ mod ongoing;
 #[cfg(test)]
 mod reply_tests;
 mod tasks;
+pub(crate) use tasks::Pickup;
 mod wake;
 mod webhook_queue;
 pub use budget::{
