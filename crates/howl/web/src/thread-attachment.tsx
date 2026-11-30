@@ -29,10 +29,13 @@ function staticPage(html: string) {
   const template = document.createElement("template");
   template.innerHTML = html;
   template.content.querySelectorAll("base,meta,link,script,form,iframe,frame,object,embed,svg,math").forEach(node => node.remove());
-  template.content.querySelectorAll("[href],[ping],[target]").forEach(node => {
-    node.removeAttribute("href");
-    node.removeAttribute("ping");
-    node.removeAttribute("target");
+  const attributes = ["href", "ping", "target", "src", "srcset", "poster", "background", "data"];
+  template.content.querySelectorAll(attributes.map(name => `[${name}]`).join(",")).forEach(node => {
+    for (const name of attributes) {
+      const value = node.getAttribute(name);
+      if (name === "src" && node.localName === "img" && value && /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(value)) continue;
+      node.removeAttribute(name);
+    }
   });
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">${template.innerHTML}`;
 }
@@ -51,7 +54,8 @@ export function AttachFile({ address }: { address: FileAddress }) {
     try {
       const query = new URLSearchParams({ channel: address.channel, cursor: String(address.cursor), message: address.message, name: file.name });
       if (address.peer) query.set("peer", address.peer);
-      await request(`/api/files/upload?${query}`, file, "application/octet-stream");
+      const response = await request(`/api/files/upload?${query}`, file, "application/octet-stream");
+      await response.json();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not attach the file.");
     } finally { setBusy(false); }
@@ -69,7 +73,7 @@ export function AttachFile({ address }: { address: FileAddress }) {
 
 export function ThreadAttachment({ file, channel, peer, cursor, message }: FileAddress & { file: Attachment }) {
   const extension = file.name.split(".").at(-1)?.toLowerCase() ?? "";
-  const image = images[extension];
+  const image = Object.hasOwn(images, extension) ? images[extension] : undefined;
   const html = extension === "html" || extension === "htm";
   const [expanded, setExpanded] = useState(false);
   const [preview, setPreview] = useState<string>();

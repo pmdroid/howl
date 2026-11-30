@@ -170,7 +170,7 @@ async fn guard(State(web): State<Arc<Web>>, request: Request, next: Next) -> Res
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap()),
         (
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; frame-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob: data:; frame-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                 .parse()
                 .unwrap(),
         ),
