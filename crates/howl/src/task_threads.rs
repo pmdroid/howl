@@ -62,6 +62,21 @@ pub enum Command {
     Retry {
         task: String,
     },
+    Hold {
+        task: String,
+        text: String,
+    },
+    Resume {
+        task: String,
+    },
+    Reassign {
+        task: String,
+        pickup: Option<String>,
+    },
+    Cancel {
+        task: String,
+        text: String,
+    },
 }
 
 impl Command {
@@ -87,10 +102,29 @@ impl Command {
                 note(text)?;
                 task
             }
-            Self::Retry { task } => task,
+            Self::Hold { task, text } | Self::Cancel { task, text } => {
+                note(text)?;
+                task
+            }
+            Self::Reassign { task, pickup } => {
+                pickup_target(pickup.as_deref())?;
+                task
+            }
+            Self::Retry { task } | Self::Resume { task } => task,
             _ => return Err(invalid("expected a task mutation")),
         };
         id(task)
+    }
+
+    pub(crate) fn owner_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Retry { .. }
+                | Self::Hold { .. }
+                | Self::Resume { .. }
+                | Self::Reassign { .. }
+                | Self::Cancel { .. }
+        )
     }
 }
 
@@ -109,6 +143,35 @@ pub(crate) enum Status {
     Failed {
         holder: String,
     },
+    Held,
+    Cancelled,
+}
+
+impl Status {
+    pub(crate) fn available(&self, now: u64) -> bool {
+        matches!(self, Self::Ready)
+            || matches!(self, Self::Claimed { expires_at, .. } if *expires_at <= now)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Routing {
+    pub pickup: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub claim_after: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl Routing {
+    pub(crate) fn permits_claim(&self, device: &Id) -> bool {
+        self.pickup.as_deref().is_none_or(|pickup| {
+            pickup == "any" || pickup.eq_ignore_ascii_case(&hex::encode(device))
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -120,6 +183,10 @@ pub(crate) enum Action {
     Complete,
     Fail,
     Retry,
+    Hold,
+    Resume,
+    Reassign,
+    Cancel,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -141,6 +208,8 @@ pub(crate) enum Event {
         actor: String,
         action: Action,
         status: Status,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routing: Option<Routing>,
         text: Option<String>,
     },
     Rejected {
@@ -171,6 +240,7 @@ impl Event {
                 request,
                 actor,
                 text,
+                routing,
                 ..
             } => {
                 id(task).ok()?;
@@ -178,6 +248,9 @@ impl Event {
                 id(actor).ok()?;
                 if let Some(text) = text {
                     note(text).ok()?;
+                }
+                if let Some(routing) = routing {
+                    pickup_target(routing.pickup.as_deref()).ok()?;
                 }
             }
             Self::Rejected {
@@ -408,10 +481,11 @@ pub(crate) fn apply(
             let root = store
                 .task_root(request.channel, request.epoch, task)
                 .map_err(io::Error::other)?;
-            match store.task_status(&root) {
-                Ok(status) => {
-                    if matches!(command, Command::Retry { .. }) && !root.opened_by(actor) {
-                        Err(invalid("only the task opener can retry it"))
+            match store.task_state(&root) {
+                Ok((status, previous_routing)) => {
+                    let routing = previous_routing.clone().unwrap_or_else(|| root.routing());
+                    if command.owner_only() && !root.opened_by(actor) {
+                        Err(invalid("only the task opener can manage it"))
                     } else if matches!(command, Command::Claim { .. })
                         && !store
                             .task_unmet_needs(&root)
@@ -420,11 +494,30 @@ pub(crate) fn apply(
                     {
                         Err(invalid("task prerequisites are incomplete"))
                     } else if matches!(command, Command::Claim { .. })
-                        && !root.permits_claim(&actor.device)
+                        && !routing.permits_claim(&actor.device)
                     {
                         Err(invalid("task is assigned to another device"))
+                    } else if matches!(&command, Command::Reassign { pickup, .. } if pickup_target(pickup.as_deref())?.is_some_and(|device| !node::can_respond(&roster, &device)))
+                    {
+                        Err(invalid(
+                            "the assigned agent must be a channel member with send and receive access",
+                        ))
                     } else {
-                        decide(command, status, actor, request.message, now)
+                        let mut updated = routing.clone();
+                        decide(command, status, &mut updated, actor, request.message, now).map(
+                            |(action, status, text)| {
+                                (
+                                    action,
+                                    status,
+                                    text,
+                                    if updated != routing {
+                                        Some(updated)
+                                    } else {
+                                        previous_routing
+                                    },
+                                )
+                            },
+                        )
                     }
                 }
                 Err(crate::delivery::Error::Io(error))
@@ -439,13 +532,14 @@ pub(crate) fn apply(
         };
         let message = hex::encode(request.message);
         let event = match outcome {
-            Ok((action, status, text)) => Event::Applied {
+            Ok((action, status, text, routing)) => Event::Applied {
                 task: hex::encode(task),
                 request: message,
                 actor: hex::encode(actor.device),
                 action,
                 status,
                 text,
+                routing,
             },
             Err(error) => Event::Rejected {
                 task: hex::encode(task),
@@ -461,6 +555,7 @@ pub(crate) fn apply(
 fn decide(
     command: Command,
     status: Status,
+    routing: &mut Routing,
     actor: Device,
     request: Id,
     now: u64,
@@ -468,14 +563,8 @@ fn decide(
     let holder = hex::encode(actor.device);
     match command {
         Command::Claim { seconds, .. } => {
-            match status {
-                Status::Completed { .. } | Status::Failed { .. } => {
-                    return Err(invalid("task is already closed"));
-                }
-                Status::Claimed { expires_at, .. } if expires_at > now => {
-                    return Err(invalid("task already has an active lease"));
-                }
-                _ => {}
+            if !status.available(now) || routing.claim_after > now {
+                return Err(invalid("task is not available to claim"));
             }
             Ok((
                 Action::Claim,
@@ -486,6 +575,32 @@ fn decide(
                 },
                 None,
             ))
+        }
+        Command::Hold { text, .. } if matches!(status, Status::Ready | Status::Claimed { .. }) => {
+            fence_claim(&status, routing, now);
+            Ok((Action::Hold, Status::Held, Some(text)))
+        }
+        Command::Resume { .. } if matches!(status, Status::Held) => {
+            Ok((Action::Resume, Status::Ready, None))
+        }
+        Command::Reassign { pickup, .. }
+            if !matches!(status, Status::Completed { .. } | Status::Cancelled) =>
+        {
+            fence_claim(&status, routing, now);
+            routing.pickup = pickup_target(pickup.as_deref())?
+                .map(hex::encode)
+                .or(pickup);
+            let status = if matches!(status, Status::Claimed { .. }) {
+                Status::Ready
+            } else {
+                status
+            };
+            Ok((Action::Reassign, status, None))
+        }
+        Command::Cancel { text, .. }
+            if !matches!(status, Status::Completed { .. } | Status::Cancelled) =>
+        {
+            Ok((Action::Cancel, Status::Cancelled, Some(text)))
         }
         Command::Retry { .. } if matches!(status, Status::Failed { .. }) => {
             Ok((Action::Retry, Status::Ready, None))
@@ -526,13 +641,100 @@ fn decide(
                 _ => unreachable!(),
             }
         }
-        _ => Err(invalid("expected a task mutation")),
+        _ => Err(invalid(
+            "this action is unavailable in the current task state",
+        )),
+    }
+}
+
+fn fence_claim(status: &Status, routing: &mut Routing, now: u64) {
+    if let Status::Claimed { expires_at, .. } = status
+        && *expires_at > now
+    {
+        routing.claim_after = routing.claim_after.max(*expires_at);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_controls_revoke_the_old_lease_and_preserve_its_expiry_fence() {
+        let worker = Device {
+            account: [1; 32],
+            device: [2; 32],
+        };
+        let next = Device {
+            account: [1; 32],
+            device: [3; 32],
+        };
+        let task = hex::encode([4; 32]);
+        let claim = || Command::Claim {
+            task: task.clone(),
+            seconds: 60,
+        };
+        let mut routing = Routing::default();
+        let (_, active, _) =
+            decide(claim(), Status::Ready, &mut routing, worker, [5; 32], 100).unwrap();
+        let (_, held, _) = decide(
+            Command::Hold {
+                task: task.clone(),
+                text: "Waiting for input".into(),
+            },
+            active,
+            &mut routing,
+            worker,
+            [6; 32],
+            104,
+        )
+        .unwrap();
+        assert!(matches!(held, Status::Held));
+        let complete = Command::Complete {
+            task: task.clone(),
+            lease: hex::encode([5; 32]),
+            text: "Old result".into(),
+        };
+        assert!(decide(complete, held.clone(), &mut routing, worker, [7; 32], 105).is_err());
+        let (_, held, _) = decide(
+            Command::Reassign {
+                task: task.clone(),
+                pickup: Some(hex::encode(next.device)),
+            },
+            held,
+            &mut routing,
+            worker,
+            [8; 32],
+            106,
+        )
+        .unwrap();
+        assert!(!routing.permits_claim(&worker.device));
+        assert!(routing.permits_claim(&next.device));
+        let (_, ready, _) = decide(
+            Command::Resume { task: task.clone() },
+            held,
+            &mut routing,
+            worker,
+            [9; 32],
+            107,
+        )
+        .unwrap();
+        assert!(decide(claim(), ready.clone(), &mut routing, next, [10; 32], 159).is_err());
+        let (_, active, _) = decide(claim(), ready, &mut routing, next, [11; 32], 160).unwrap();
+        let (_, cancelled, _) = decide(
+            Command::Cancel {
+                task,
+                text: "Superseded".into(),
+            },
+            active,
+            &mut routing,
+            worker,
+            [12; 32],
+            165,
+        )
+        .unwrap();
+        assert!(!cancelled.available(230));
+    }
 
     #[test]
     fn expired_lease_cannot_finish_after_the_same_agent_reclaims() {
@@ -547,16 +749,29 @@ mod tests {
         };
         let first = [4; 32];
         let second = [5; 32];
-        let (_, status, _) = decide(claim(), Status::Ready, actor, first, 100).unwrap();
-        assert!(decide(claim(), status.clone(), actor, second, 104).is_err());
-        let (_, status, _) = decide(claim(), status, actor, second, 105).unwrap();
+        let mut routing = Routing::default();
+        let (_, status, _) =
+            decide(claim(), Status::Ready, &mut routing, actor, first, 100).unwrap();
+        assert!(decide(claim(), status.clone(), &mut routing, actor, second, 104).is_err());
+        let (_, status, _) = decide(claim(), status, &mut routing, actor, second, 105).unwrap();
         let complete = |lease| Command::Complete {
             task: task.clone(),
             lease: hex::encode(lease),
             text: "Finished".into(),
         };
-        assert!(decide(complete(first), status.clone(), actor, [6; 32], 106).is_err());
-        let (_, status, _) = decide(complete(second), status, actor, [7; 32], 106).unwrap();
+        assert!(
+            decide(
+                complete(first),
+                status.clone(),
+                &mut routing,
+                actor,
+                [6; 32],
+                106
+            )
+            .is_err()
+        );
+        let (_, status, _) =
+            decide(complete(second), status, &mut routing, actor, [7; 32], 106).unwrap();
         assert!(matches!(status, Status::Completed { .. }));
     }
 }

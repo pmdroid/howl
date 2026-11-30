@@ -165,6 +165,15 @@ impl Worker {
             if node::unix_time()?.saturating_add(1) >= lease.expires_at {
                 return Err(io::Error::other("task lease expired"));
             }
+            let directory = StateDirectory::open(state)?;
+            let store = node::open_delivery(state, &directory, &local)?;
+            let root = store
+                .task_root(channel, thread.epoch, candidate.task)
+                .map_err(io::Error::other)?;
+            if !matches!(store.task_state(&root).map_err(io::Error::other)?.0, Status::Claimed { lease: current, .. } if current == lease.id)
+            {
+                return Err(io::Error::other("task lease revoked"));
+            }
             Ok(())
         };
         confirm(&lease)?;

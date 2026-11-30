@@ -85,6 +85,10 @@ pub(super) enum Command {
         channel: String,
         task: String,
     },
+    ManageTask {
+        channel: String,
+        command: task_threads::Command,
+    },
     DeviceRequests,
     ApproveDevice {
         device: String,
@@ -284,6 +288,9 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
                 task_threads::Command::Retry { task },
             )
             .await;
+        }
+        Command::ManageTask { channel, command } if command.owner_only() => {
+            return task_threads::execute(state, id(&channel)?, command).await;
         }
         Command::DeviceRequests => {
             return serde_json::to_value(network_client::device_requests(state).await?)
@@ -517,6 +524,7 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         | Command::TaskThread { .. }
         | Command::CreateTask { .. }
         | Command::RetryTask { .. }
+        | Command::ManageTask { .. }
         | Command::DeviceRequests
         | Command::ApproveDevice { .. }
         | Command::DenyDevice { .. } => Err(io::Error::other("Invalid local command")),

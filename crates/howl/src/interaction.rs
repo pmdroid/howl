@@ -187,6 +187,10 @@ impl From<ChannelEvent> for Event {
                         Action::Complete => "completed",
                         Action::Fail => "failed",
                         Action::Retry => "retried",
+                        Action::Hold => "held",
+                        Action::Resume => "resumed",
+                        Action::Reassign => "reassigned",
+                        Action::Cancel => "cancelled",
                     };
                     let header = format!("Task {} · {label}", &task[..10]);
                     message.in_reply_to = Some(task);
