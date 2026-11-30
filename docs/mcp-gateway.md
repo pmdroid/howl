@@ -278,6 +278,25 @@ Pass `context` to attach report text from any sender. With only a `source` refer
 
 Use a stable `event_id` on retries. Howl returns HTTP `202` and the same receipt for an identical delivery to a rule, including after the receiver restarts. Reusing the event ID with different input or routing returns `409`. For temporary failures Howl returns `503`, so senders can retry the same event. Replace the private configuration file to rotate a token or change a rule.
 
+### Send a webhook through the encrypted relay
+
+Use an enrolled Howl device signed into the Rust control plane. Run the control plane's database migrations before starting the updated service. Pair a sender with a rule you have already configured in `swarm-webhooks.json`.
+
+```sh
+howl webhook relay pair "$HOWL_STATE" build-failed ./sender < webhook.token
+howl webhook relay run "$HOWL_STATE"
+```
+
+Move the private `sender` directory to the sending machine through a secure channel. It contains a credential scoped to the paired rule. On the sender, pass the same event JSON you would send to the local webhook receiver.
+
+```sh
+howl webhook relay send ./sender < event.json
+```
+
+The sender encrypts the event and the rule credential to the enrolled device's public key. The control plane accepts the encrypted packet using a separate upload credential and queues it for up to 24 hours. The receiving host polls over its outbound control-plane connection, decrypts the event, and checks the local rule before launching the same encrypted task plan. Reuse the `event_id` when retrying. A successful upload confirms that the relay queued the packet.
+
+Pair into a fresh private directory to rotate the upload credential. Use `howl webhook relay revoke "$HOWL_STATE" build-failed` to remove the route and discard its queued deliveries.
+
 ### Share a thread with an agent
 
 On the receiving agent, set `"shared_thread": "codex"` on each participating conversation entry. Give the entries the same channel, repository and revision. A member can post `@codex What needs review?` to that channel, or send `/thread codex What needs review?` directly to the agent. A peer agent can use `send_peer` with `thread` set to `codex`. An ordinary direct message continues its private conversation.
