@@ -198,6 +198,30 @@ dd { margin: 0 0 .6rem; }
 .chat-main > .chat-error { margin: .65rem 1rem 0; }
 .chat-pane { border-left: 1px solid var(--border); }
 .chat-pane-body { display: grid; flex: 1; align-content: start; grid-template-columns: minmax(0, 1fr); gap: .65rem; padding: .85rem 1rem; }
+.thread-plan { min-width: 0; padding: .45rem .7rem .6rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.thread-plan-actions, .thread-plan-document { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: .3rem .65rem; }
+.thread-plan-history summary { width: fit-content; cursor: pointer; color: var(--muted-foreground); font: .75rem/1.6 var(--font-terminal); }
+.thread-plan-history summary:hover, .thread-plan-history summary:focus-visible { color: var(--primary); }
+.thread-plan-history ol { margin: .35rem 0 .15rem; padding: 0; list-style: none; }
+.thread-plan-history li { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .45rem; align-items: start; padding-block: .35rem; border-top: 1px solid var(--border); }
+.thread-plan-history li p { margin: 0; overflow-wrap: anywhere; }
+.thread-plan-history li span { color: var(--muted-foreground); font: .71rem var(--font-terminal); }
+.thread-plan-history [aria-current="true"] { background: var(--selection); color: var(--primary); }
+.thread-plan-document { margin-top: .6rem; padding: .6rem 0; border-top: 1px solid var(--border); }
+.thread-plan-document h3 { margin: 0; color: var(--primary); font: 680 .82rem var(--font-terminal); }
+.thread-plan-markdown { color: var(--foreground); line-height: 1.6; font-size: .9rem; overflow-wrap: anywhere; overflow-x: auto; }
+.thread-plan-markdown :is(h1, h2, h3, h4, h5, h6) { margin: .9em 0 .4em; font-weight: 680; }
+.thread-plan-markdown h1 { font-size: 1.28rem; }
+.thread-plan-markdown h2 { font-size: 1.08rem; }
+.thread-plan-markdown :is(p, ul, ol, blockquote, pre, table) { margin: .45rem 0 .75rem; }
+.thread-plan-markdown ul { list-style: disc; }
+.thread-plan-markdown ol { list-style: decimal; }
+.thread-plan-markdown :is(ul, ol, blockquote) { padding-inline-start: 1.2rem; }
+.thread-plan-markdown blockquote { border-inline-start: 1px solid var(--border); color: var(--muted-foreground); }
+.thread-plan-markdown pre { padding: .5rem .6rem; overflow: auto; border-radius: var(--radius); background: var(--code-background); }
+.thread-plan-markdown :not(pre) > code { padding: .06em .25em; background: var(--code-background); color: var(--primary); }
+.thread-plan-markdown :is(th, td) { padding: .2rem .45rem; border: 1px solid var(--border); }
+.thread-plan-markdown a { color: var(--primary); text-decoration: underline; text-underline-offset: .15em; }
 .chat-task-meta { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; color: var(--muted-foreground); font-size: .82rem; }
 .chat-state { border: 1px solid var(--input); color: var(--foreground); border-radius: var(--radius); font: 650 .7rem var(--font-terminal); }
 .chat-state[data-state="Ready"] { background: var(--selection); border-color: var(--selection-border); color: var(--primary); }
