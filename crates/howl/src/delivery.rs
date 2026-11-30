@@ -1233,6 +1233,9 @@ impl DeliveryStore {
     }
 
     pub fn backup(&mut self, destination: &Path, key: &Id) -> Result<()> {
+        let schema: u32 = self
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
         let parent = destination
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -1249,9 +1252,13 @@ impl DeliveryStore {
             "ATTACH DATABASE ?1 AS backup_store KEY ?2",
             params![path, as_text(&encoded_key)],
         )?;
-        let exported =
-            self.connection
-                .query_row("SELECT sqlcipher_export('backup_store')", [], |_| Ok(()));
+        let exported = self
+            .connection
+            .query_row("SELECT sqlcipher_export('backup_store')", [], |_| Ok(()))
+            .and_then(|()| {
+                self.connection
+                    .pragma_update(Some("backup_store"), "user_version", schema)
+            });
         let detached = self.connection.execute("DETACH DATABASE backup_store", []);
         exported?;
         detached?;
