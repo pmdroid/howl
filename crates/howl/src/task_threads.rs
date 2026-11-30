@@ -1,3 +1,7 @@
+mod plan;
+
+pub use plan::Plan;
+
 use std::{io, path::Path, time::Duration};
 
 use howl_envelope::Id;
@@ -34,6 +38,11 @@ pub enum Command {
         needs: Vec<String>,
         #[serde(default)]
         pickup: Option<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+    },
+    CreatePlan {
+        plan: Plan,
     },
     Claim {
         task: String,
@@ -198,6 +207,11 @@ pub(crate) enum Event {
         needs: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pickup: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+    },
+    Plan {
+        plan: Plan,
     },
     Request {
         command: Command,
@@ -227,11 +241,14 @@ impl Event {
                 text,
                 needs,
                 pickup,
+                labels,
             } => {
                 note(text).ok()?;
                 dependencies(needs).ok()?;
                 pickup_target(pickup.as_deref()).ok()?;
+                task_labels(labels).ok()?;
             }
+            Self::Plan { plan } => plan.validate().ok()?,
             Self::Request { command } => {
                 command.mutation().ok()?;
             }
@@ -269,6 +286,7 @@ impl Event {
     pub(crate) fn index(&self, message: Id) -> (Id, u8, Option<Id>) {
         match self {
             Self::Open { .. } => (message, 0, None),
+            Self::Plan { .. } => unreachable!("plans have one index entry per task"),
             Self::Request { command } => (command.mutation().expect("validated request"), 1, None),
             Self::Applied { task, request, .. } => (id(task).unwrap(), 2, id(request).ok()),
             Self::Rejected { task, request, .. } => (id(task).unwrap(), 3, id(request).ok()),
@@ -284,7 +302,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn id(text: &str) -> io::Result<Id> {
+pub(crate) fn id(text: &str) -> io::Result<Id> {
     let mut id = [0; 32];
     hex::decode_to_slice(text, &mut id)
         .map_err(|_| invalid("expected a full task, request, or lease ID"))?;
@@ -315,6 +333,34 @@ pub(crate) fn dependencies(needs: &[String]) -> io::Result<Vec<Id>> {
 
 fn pickup_target(pickup: Option<&str>) -> io::Result<Option<Id>> {
     pickup.filter(|target| *target != "any").map(id).transpose()
+}
+
+pub(crate) fn task_labels(labels: &[String]) -> io::Result<Vec<String>> {
+    if labels.len() > 8 {
+        return Err(invalid("a task or worker can have at most eight labels"));
+    }
+    let mut result = Vec::new();
+    for label in labels {
+        let label = label.trim().to_ascii_lowercase();
+        let valid = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
+        };
+        if label.len() > 48
+            || !label
+                .split_once('=')
+                .map_or_else(|| valid(&label), |(key, value)| valid(key) && valid(value))
+            || result.contains(&label)
+        {
+            return Err(invalid(
+                "use distinct task labels like review or role=review",
+            ));
+        }
+        result.push(label);
+    }
+    Ok(result)
 }
 
 fn duration(seconds: u64) -> io::Result<()> {
@@ -373,6 +419,7 @@ pub async fn execute(state: &Path, channel: Id, command: Command) -> io::Result<
             text,
             needs,
             pickup,
+            labels,
         } => {
             note(&text)?;
             let needs = dependencies(&needs)?;
@@ -388,14 +435,25 @@ pub async fn execute(state: &Path, channel: Id, command: Command) -> io::Result<
                 ));
             }
             let pickup = target.map(hex::encode).or(pickup);
+            let labels = task_labels(&labels)?;
             drop(store);
             let event = Event::Open {
                 text,
                 needs: needs.into_iter().map(hex::encode).collect(),
                 pickup,
+                labels,
             };
             let receipt = node::send_channel(state, channel, &event.encode()?).await?;
             Ok(json!({"task": receipt_id(&receipt)?, "owner": sender}))
+        }
+        Command::CreatePlan { plan } => {
+            plan.validate()?;
+            drop(store);
+            let event = Event::Plan { plan: plan.clone() };
+            let receipt = node::send_channel(state, channel, &event.encode()?).await?;
+            let message = id(receipt_id(&receipt)?)?;
+            Ok(json!({"plan": hex::encode(message), "owner": sender,
+                "tasks": plan.ids(message).zip(&plan.tasks).map(|(task, step)| json!({"key": step.key, "task": hex::encode(task)})).collect::<Vec<_>>()}))
         }
         command => {
             let task = command.mutation()?;
@@ -429,6 +487,34 @@ pub async fn execute(state: &Path, channel: Id, command: Command) -> io::Result<
             }
         }
     }
+}
+
+pub(crate) fn existing_plan(
+    store: &DeliveryStore,
+    roster: &Channel,
+    local: &Id,
+    text: &str,
+) -> io::Result<Option<Id>> {
+    let Some(Event::Plan { plan }) = Event::decode(text) else {
+        return Ok(None);
+    };
+    if !permission(roster, local, true) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if let Some((message, saved)) = store
+        .local_task_plan(*roster.id(), roster.epoch(), &plan.nonce)
+        .map_err(io::Error::other)?
+    {
+        return if plan == saved {
+            Ok(Some(message))
+        } else {
+            Err(invalid(
+                "this plan nonce already belongs to a different plan",
+            ))
+        };
+    }
+    plan.validate_channel(store, roster)?;
+    Ok(None)
 }
 
 fn receipt_id(receipt: &str) -> io::Result<&str> {

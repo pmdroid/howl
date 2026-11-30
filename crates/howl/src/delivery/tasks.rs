@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{DeliveryStore, Device, Error, Id, Result};
-use crate::task_threads::{Event, Routing, Status, dependencies};
+use crate::task_threads::{Event, Plan, Routing, Status, dependencies, task_labels};
 
 pub(crate) struct Root {
     channel: Id,
@@ -14,6 +14,7 @@ pub(crate) struct Root {
     text: String,
     needs: Vec<Id>,
     pickup: Option<String>,
+    labels: Vec<String>,
 }
 
 impl Root {
@@ -49,6 +50,21 @@ pub(super) fn record(connection: &Connection, cursor: i64, message: Id, text: &s
     let Some(event) = Event::decode(text) else {
         return Ok(());
     };
+    if let Event::Plan { plan } = event {
+        let added = connection.execute(
+            "INSERT INTO channel_task_plans(cursor, nonce)
+             SELECT ?1, ?2 FROM channel_event_addresses WHERE cursor = ?1 AND recipient IS NULL",
+            params![cursor, plan.nonce],
+        )?;
+        if added > 0 {
+            let mut insert = connection
+                .prepare("INSERT INTO channel_tasks(cursor, task, kind) VALUES (?1, ?2, 0)")?;
+            for task in plan.ids(message) {
+                insert.execute(params![cursor, task])?;
+            }
+        }
+        return Ok(());
+    }
     let (task, kind, request) = event.index(message);
     connection.execute(
         "INSERT INTO channel_tasks(cursor, task, kind, request)
@@ -63,12 +79,38 @@ fn decode(body: &str) -> Result<Event> {
 }
 
 impl DeliveryStore {
+    pub(crate) fn local_task_plan(
+        &self,
+        channel: Id,
+        epoch: u64,
+        nonce: &str,
+    ) -> Result<Option<(Id, Plan)>> {
+        let found = self.connection.query_row(
+            "SELECT i.message, i.body FROM channel_task_plans p JOIN inbox i ON i.id = p.cursor
+             WHERE p.nonce = ?1 AND substr(i.stream, 1, 32) = ?2 AND substr(i.stream, 33, 64) = ?3 AND i.epoch = ?4
+             ORDER BY i.sequence LIMIT 1",
+            params![nonce, channel, self.local.encode(), epoch.to_be_bytes()],
+            |row| Ok((row.get::<_, Id>(0)?, row.get::<_, Option<String>>(1)?)),
+        ).optional()?;
+        match found {
+            None => Ok(None),
+            Some((message, Some(body))) => match decode(&body)? {
+                Event::Plan { plan } => Ok(Some((message, plan))),
+                _ => Err(Error::InvalidFrame),
+            },
+            Some((_, None)) => {
+                Err(io::Error::new(io::ErrorKind::NotFound, "the existing plan was pruned").into())
+            }
+        }
+    }
+
     pub(crate) fn next_task_pickup(
         &self,
         channel: Id,
         epoch: u64,
         now: u64,
         owners: &[Id],
+        labels: &[String],
         retry_after: &HashMap<Id, u64>,
     ) -> Result<Option<Pickup>> {
         let mut statement = self.connection.prepare(
@@ -94,6 +136,8 @@ impl DeliveryStore {
             let routing = change.unwrap_or_else(|| root.routing());
             if routing.pickup.is_none()
                 || !routing.permits_claim(&self.local.device)
+                || (routing.pickup.as_deref() == Some("any")
+                    && !root.labels.iter().all(|label| labels.contains(label)))
                 || !status.available(now)
                 || routing.claim_after > now
                 || !self.task_unmet_needs(&root)?.is_empty()
@@ -121,23 +165,28 @@ impl DeliveryStore {
 
     pub(crate) fn task_root(&self, channel: Id, epoch: u64, task: Id) -> Result<Root> {
         let record = self.connection.query_row(
-            "SELECT substr(i.stream, 33, 64), i.body FROM channel_tasks t JOIN inbox i ON i.id = t.cursor
+            "SELECT substr(i.stream, 33, 64), i.body, i.message FROM channel_tasks t JOIN inbox i ON i.id = t.cursor
              WHERE t.task = ?1 AND t.kind = 0 AND substr(i.stream, 1, 32) = ?2 AND i.epoch = ?3",
             params![task, channel, epoch.to_be_bytes()],
-            |row| Ok((row.get::<_, [u8; 64]>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| Ok((row.get::<_, [u8; 64]>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Id>(2)?)),
         ).optional()?;
-        let Some((owner, Some(body))) = record else {
+        let Some((owner, Some(body), message)) = record else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "task is unavailable in this channel epoch",
             )
             .into());
         };
+        let root = match decode(&body)? {
+            Event::Plan { plan } => plan.open(message, task)?,
+            open => open,
+        };
         let Event::Open {
             text,
             needs,
             pickup,
-        } = decode(&body)?
+            labels,
+        } = root
         else {
             return Err(Error::InvalidFrame);
         };
@@ -149,6 +198,7 @@ impl DeliveryStore {
             text,
             needs: dependencies(&needs)?,
             pickup,
+            labels: task_labels(&labels)?,
         })
     }
 
@@ -295,6 +345,7 @@ impl DeliveryStore {
             "needs": root.needs.iter().map(hex::encode).collect::<Vec<_>>(),
             "waiting_for": waiting_for.iter().map(hex::encode).collect::<Vec<_>>(),
             "pickup": routing.pickup,
+            "labels": root.labels,
             "claim_after": (routing.claim_after > now).then_some(routing.claim_after),
         }))
     }

@@ -1039,6 +1039,7 @@ impl Action {
                         text,
                         needs: Vec::new(),
                         pickup: None,
+                        labels: Vec::new(),
                     },
                 )
                 .await?;

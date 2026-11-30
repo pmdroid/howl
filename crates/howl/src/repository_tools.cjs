@@ -52,7 +52,7 @@ if (process.argv[2] === "work") {
     inputSchema: {
       type: "object",
       properties: {
-        action: { enum: ["list", "read", "outcome", "create", "claim", "renew", "progress", "complete", "fail", "retry", "hold", "resume", "reassign", "cancel"] },
+        action: { enum: ["list", "read", "outcome", "create", "create_plan", "claim", "renew", "progress", "complete", "fail", "retry", "hold", "resume", "reassign", "cancel"] },
         task: { type: "string", description: "Full task ID for read, outcome, claim, renew, progress, and complete." },
         request: { type: "string", description: "Use with outcome to check a pending request." },
         lease: { type: "string", description: "Current lease ID for renew, progress, and complete." },
@@ -60,6 +60,15 @@ if (process.argv[2] === "work") {
         text: { type: "string", description: "Task description, progress, or result." },
         needs: { type: "array", maxItems: 8, items: { type: "string" }, description: "Full IDs of tasks in this channel that must complete first. Use with create." },
         pickup: { type: "string", description: "Use with create or reassign. Set to any for any configured worker, or use the full device ID of a specific agent. Omit for manual pickup." },
+        labels: { type: "array", maxItems: 8, items: { type: "string" }, description: "Require automatic workers to advertise all of these labels. Use with create." },
+        plan: { type: "object", description: "A group of tasks. Use with create_plan. Task needs may name other keys in the plan or full task IDs in the channel.",
+          properties: { nonce: { type: "string", pattern: "^[0-9a-f]{32}$", description: "Retry the same plan with the same nonce." }, tasks: {
+            type: "array", minItems: 1, maxItems: 12, items: { type: "object", properties: {
+              key: { type: "string" }, text: { type: "string" }, pickup: { type: "string" },
+              needs: { type: "array", maxItems: 8, items: { type: "string" } }, labels: { type: "array", maxItems: 8, items: { type: "string" } },
+            }, required: ["key", "text"], additionalProperties: false },
+          } }, required: ["nonce", "tasks"], additionalProperties: false,
+        },
       },
       required: ["action"],
       additionalProperties: false,

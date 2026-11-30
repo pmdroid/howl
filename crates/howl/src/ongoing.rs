@@ -74,6 +74,8 @@ struct Conversation {
     schedules: Vec<Schedule>,
     #[serde(default, deserialize_with = "decode_ids")]
     task_pickup_from: Vec<Id>,
+    #[serde(default)]
+    task_pickup_labels: Vec<String>,
     #[serde(skip)]
     member_channel: Option<Id>,
 }
@@ -130,6 +132,12 @@ impl Conversation {
         {
             return Err(invalid(
                 "automatic pickup requires channel replies and up to eight distinct task authors",
+            ));
+        }
+        self.task_pickup_labels = crate::task_threads::task_labels(&self.task_pickup_labels)?;
+        if !self.task_pickup_labels.is_empty() && self.task_pickup_from.is_empty() {
+            return Err(invalid(
+                "task pickup labels require configured task authors",
             ));
         }
         node::parse_route(self.route().as_bytes())?;
@@ -354,6 +362,7 @@ where
                         peers: parent.peers.iter().filter(|peer| node::can_respond(&roster, &peer.id)).cloned().collect(),
                         schedules: Vec::new(),
                         task_pickup_from: parent.task_pickup_from.clone(),
+                        task_pickup_labels: parent.task_pickup_labels.clone(),
                         member_channel: Some(creator),
                     });
                     public_channels.insert((channel, creator), conversation.clone());

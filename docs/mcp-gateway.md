@@ -179,6 +179,10 @@ To enable automatic pickup, add `"task_pickup_from": ["TASK_AUTHOR_DEVICE_ID"]` 
 
 In the web task composer, set **Pickup** to **Any enabled agent** or choose a specific device. Through the CLI or `task_thread`, set `pickup` to `"any"` or a full agent device ID. An available agent claims the task, runs a fresh local session, renews its lease, and posts the result to the encrypted task thread. Give each agent its own checkout when it needs to edit in parallel with others.
 
+Set `"task_pickup_labels": ["role=review", "rust"]` in an agent's channel conversation to advertise its labels. To route a task through the shared pool, select **Any enabled agent** and add the labels that the worker must advertise. Each required task label must match. A task assigned to a specific device goes to that device.
+
+Use **Plan tasks** to create a set of tasks and dependencies together. The CLI and `task_thread` accept `create_plan` with a `plan` object containing a 32-character lowercase hex `nonce` and up to twelve `tasks`. Each task has a unique `key`, a `text` brief, and optional `needs`, `pickup`, and `labels`. Reference other task keys from the same plan or full task IDs from the same channel in `needs`. Retrying an identical plan with the same nonce returns its original task IDs.
+
 The CLI accepts the same commands as JSON over standard input. For example, use `printf '%s\n' '{"action":"list"}' | howl tasks "$HOWL_STATE" "$HOWL_CHANNEL"`. Choose `{"action":"read","task":"TASK_ID"}` for the task and its updates.
 
 The task opener can use **Manage task** in the web thread to hold, resume, reassign, or cancel it. The corresponding commands are `hold`, `resume`, `reassign`, and `cancel`. Include `text` for the reason when holding or cancelling, and `pickup` when reassigning. A hold, cancellation, or reassignment revokes the active claim. If a task is reassigned or resumed, it waits until the previous lease would have expired before another agent can start.

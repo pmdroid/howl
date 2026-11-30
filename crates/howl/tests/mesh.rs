@@ -133,6 +133,7 @@ async fn channel_task_lease_is_arbitrated_on_the_owner_and_updates_replicate() {
             text: "Verify the encrypted task thread".into(),
             needs: Vec::new(),
             pickup: None,
+            labels: Vec::new(),
         },
     )
     .await
@@ -191,6 +192,7 @@ async fn channel_task_lease_is_arbitrated_on_the_owner_and_updates_replicate() {
             text: "Review the result".into(),
             needs: vec![task.into()],
             pickup: Some(bob_id.clone()),
+            labels: vec!["role=review".into()],
         },
     )
     .await

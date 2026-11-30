@@ -80,6 +80,12 @@ pub(super) enum Command {
         #[serde(default)]
         needs: Vec<String>,
         pickup: Option<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+    },
+    CreateTaskPlan {
+        channel: String,
+        plan: task_threads::Plan,
     },
     RetryTask {
         channel: String,
@@ -269,6 +275,7 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
             text,
             needs,
             pickup,
+            labels,
         } => {
             return task_threads::execute(
                 state,
@@ -277,6 +284,7 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
                     text,
                     needs,
                     pickup,
+                    labels,
                 },
             )
             .await;
@@ -286,6 +294,14 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
                 state,
                 id(&channel)?,
                 task_threads::Command::Retry { task },
+            )
+            .await;
+        }
+        Command::CreateTaskPlan { channel, plan } => {
+            return task_threads::execute(
+                state,
+                id(&channel)?,
+                task_threads::Command::CreatePlan { plan },
             )
             .await;
         }
@@ -523,6 +539,7 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         | Command::ChannelTasks { .. }
         | Command::TaskThread { .. }
         | Command::CreateTask { .. }
+        | Command::CreateTaskPlan { .. }
         | Command::RetryTask { .. }
         | Command::ManageTask { .. }
         | Command::DeviceRequests

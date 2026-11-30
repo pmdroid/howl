@@ -270,6 +270,9 @@ impl DeliveryStore {
         tx.execute_batch(include_str!("delivery/integration_runs.sql"))?;
         tx.execute_batch(include_str!("delivery/ongoing.sql"))?;
         tx.execute_batch(include_str!("delivery/tasks.sql"))?;
+        if schema < 2 {
+            tx.execute_batch(include_str!("delivery/task_plans.sql"))?;
+        }
         tx.execute_batch(include_str!("presence.sql"))?;
         tx.execute_batch(include_str!("delivery/budget.sql"))?;
         tx.execute(

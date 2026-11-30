@@ -14,7 +14,7 @@ type Message = { channel: string; cursor: number; message: string; sender: strin
 type ReplyActivity = { message: string; device: string };
 type Page = { events: Omit<Message, "channel">[]; cursor: number; reply_activity_until: number | null; channel_reply_activity?: ReplyActivity[]; gap: boolean; more: boolean };
 type TaskState = { status: "ready" | "held" | "cancelled" } | { status: "claimed"; holder: string; expires_at: number } | { status: "completed" | "failed"; holder: string };
-type Task = { task: string; owner: string; text: string; state: TaskState; ready: boolean; needs?: string[]; waiting_for?: string[]; pickup?: string | null; claim_after?: number | null };
+type Task = { task: string; owner: string; text: string; state: TaskState; ready: boolean; needs?: string[]; waiting_for?: string[]; pickup?: string | null; claim_after?: number | null; labels?: string[] };
 type Update = { action: string; actor: string; request: string; text: string | null };
 type TaskThread = Task & { updates: Update[] };
 type TaskGroup = { channel: string; tasks: Task[] };
@@ -23,6 +23,7 @@ type Pane = { kind: "message"; root: Message; peer?: string } | { kind: "task"; 
 const short = (id: string) => id.slice(0, 8);
 const time = (seconds: number) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const problem = (reason: unknown) => reason instanceof Error ? reason.message : "Howl could not complete the request.";
+const taskLabels = (value: string) => value.split(",").map(label => label.trim()).filter(Boolean);
 
 function usePoll<T>(load: () => Promise<T>, key: string, delay: number, revision = 0) {
   const [snapshot, setSnapshot] = useState<{ key: string; data?: T; error?: string }>();
@@ -100,11 +101,76 @@ function Text({ text }: { text: string }) {
           : /^https?:\/\//.test(part) ? <a key={offset} href={part} target="_blank" rel="noreferrer">{part}</a> : part)}</span>)}</div>;
 }
 
-function Composer({ destination, taskChannel, api, reply, send }: { destination: string; taskChannel?: Channel; api: Api; reply?: boolean; send: (text: string, task?: { needs: string[]; pickup?: string }) => Promise<void> }) {
+function PickupOptions({ peers, value }: { peers: Peer[]; value?: string }) {
+  return <><option value="">Manual</option><option value="any">Any enabled agent</option>
+    {peers.filter(peer => peer.can_respond).map(peer => <option key={peer.id} value={peer.id}>{peer.name ?? `Device ${short(peer.id)}`}</option>)}
+    {value && value !== "any" && !peers.some(peer => peer.can_respond && peer.id === value) && <option value={value} disabled>Unavailable device</option>}
+  </>;
+}
+
+type PlanStep = { key: string; text: string; pickup: string; labels: string; needs: string[] };
+const planStep = (index: number): PlanStep => ({ key: `task-${index}`, text: "", pickup: "", labels: "", needs: [] });
+
+function TaskPlan({ channel, api, close, created }: { channel: Channel; api: Api; close: () => void; created: (task: string) => void }) {
+  const [steps, setSteps] = useState(() => [planStep(1), planStep(2)]);
+  const next = useRef(3);
+  const request = useRef<{ body: string; nonce: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const existing = usePoll(() => api<{ tasks: Task[] }>("channel_tasks", { channel: channel.id }), channel.id, 4000);
+  const edit = (key: string, fields: Partial<PlanStep>) => setSteps(previous => previous.map(step => step.key === key ? { ...step, ...fields } : step));
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || steps.some(step => !step.text.trim())) return;
+    setBusy(true);
+    setError("");
+    try {
+      const tasks = steps.map(step => ({ ...step, text: step.text.trim(), labels: taskLabels(step.labels), pickup: step.pickup || undefined }));
+      const body = JSON.stringify(tasks);
+      if (request.current?.body !== body) request.current = { body, nonce: crypto.randomUUID().replaceAll("-", "") };
+      const result = await api<{ tasks: { task: string }[] }>("create_task_plan", { channel: channel.id, plan: { tasks, nonce: request.current.nonce } });
+      created(result.tasks[0].task);
+    } catch (reason) {
+      setError(problem(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <form className="chat-compose chat-plan" onSubmit={submit}>
+    <h2>Task plan</h2>
+    {steps.map((step, index) => {
+      const options = [...steps.filter(item => item.key !== step.key).map(item => [item.key, item.text.trim() || item.key]), ...(existing?.data?.tasks ?? []).map(task => [task.task, task.text])];
+      return <fieldset key={step.key} disabled={busy}>
+        <legend>Task {index + 1}</legend>
+        <Textarea aria-label={`Task ${index + 1} description`} required value={step.text} onChange={event => edit(step.key, { text: event.target.value })} />
+        <div className="chat-task-options">
+          <label>Pickup <select value={step.pickup} onChange={event => edit(step.key, { pickup: event.target.value })}><PickupOptions peers={channel.peers} value={step.pickup} /></select></label>
+          <Input aria-label={`Task ${index + 1} labels`} placeholder="Labels, comma-separated" value={step.labels} onChange={event => edit(step.key, { labels: event.target.value })} />
+          {!!options.length && <label>Depends on <select value="" disabled={step.needs.length === 8} onChange={event => edit(step.key, { needs: [...step.needs, event.target.value] })}>
+            <option value="" disabled>Add a prerequisite</option>
+            {options.filter(([id]) => !step.needs.includes(id)).map(([id, title]) => <option key={id} value={id}>{title.split("\n")[0].slice(0, 80)}</option>)}
+          </select></label>}
+          {step.needs.map(id => <Button type="button" key={id} variant="outline" size="sm" onClick={() => edit(step.key, { needs: step.needs.filter(need => need !== id) })}>Remove {options.find(option => option[0] === id)?.[1].split("\n")[0].slice(0, 36) ?? short(id)}</Button>)}
+          {steps.length > 1 && <Button type="button" variant="ghost" size="sm" onClick={() => setSteps(previous => previous.filter(item => item.key !== step.key).map(item => ({ ...item, needs: item.needs.filter(need => need !== step.key) })))}>Remove task {index + 1}</Button>}
+        </div>
+      </fieldset>;
+    })}
+    {(error || existing?.error) && <p className="chat-error" role="alert">{error || existing?.error}</p>}
+    <div className="chat-compose-actions">
+      <Button type="button" variant="outline" disabled={busy || steps.length === 12} onClick={() => setSteps([...steps, planStep(next.current++)])}>Add task</Button>
+      <Button type="button" variant="ghost" disabled={busy} onClick={close}>Close</Button>
+      <Button type="submit" disabled={busy || steps.some(step => !step.text.trim())}>{busy ? "Creating…" : "Create plan"}</Button>
+    </div>
+  </form>;
+}
+
+function Composer({ destination, taskChannel, api, reply, send, planCreated }: { destination: string; taskChannel?: Channel; api: Api; reply?: boolean; send: (text: string, task?: { needs: string[]; pickup?: string; labels: string[] }) => Promise<void>; planCreated?: (task: string) => void }) {
   const [value, setValue] = useState("");
   const [task, setTask] = useState(false);
   const [needs, setNeeds] = useState<string[]>([]);
   const [pickup, setPickup] = useState("");
+  const [labels, setLabels] = useState("");
+  const [planning, setPlanning] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const prerequisites = usePoll(() => api<{ tasks: Task[] }>("channel_tasks", { channel: taskChannel?.id }), task ? taskChannel?.id ?? "" : "", 4000);
@@ -114,17 +180,19 @@ function Composer({ destination, taskChannel, api, reply, send }: { destination:
     setBusy(true);
     setError("");
     try {
-      await send(value.trim(), task ? { needs, pickup: pickup || undefined } : undefined);
+      await send(value.trim(), task ? { needs, pickup: pickup || undefined, labels: taskLabels(labels) } : undefined);
       setValue("");
       setTask(false);
       setNeeds([]);
       setPickup("");
+      setLabels("");
     } catch (reason) {
       setError(problem(reason));
     } finally {
       setBusy(false);
     }
   }
+  if (planning && taskChannel && planCreated) return <TaskPlan api={api} channel={taskChannel} close={() => setPlanning(false)} created={id => { setPlanning(false); planCreated(id); }} />;
   return <form className="chat-compose" onSubmit={submit}>
     {error && <p className="chat-error" role="alert">{error}</p>}
     <div className="chat-prompt"><span aria-hidden="true">&gt;</span><Textarea
@@ -139,11 +207,10 @@ function Composer({ destination, taskChannel, api, reply, send }: { destination:
     {task && <div className="chat-task-options">
       <label>Pickup
         <select value={pickup} disabled={busy} onChange={event => setPickup(event.target.value)}>
-          <option value="">Manual</option>
-          <option value="any">Any enabled agent</option>
-          {taskChannel?.peers.filter(peer => peer.can_respond).map(peer => <option key={peer.id} value={peer.id}>{peer.name ?? `Device ${short(peer.id)}`}</option>)}
+          <PickupOptions peers={taskChannel?.peers ?? []} value={pickup} />
         </select>
       </label>
+      <Input aria-label="Task labels" placeholder="Labels, comma-separated" value={labels} disabled={busy} onChange={event => setLabels(event.target.value)} />
       {prerequisites?.data?.tasks.length ? <label>Depends on
         <select value="" disabled={busy || needs.length === 8} onChange={event => setNeeds([...needs, event.target.value])}>
           <option value="" disabled>Add a prerequisite</option>
@@ -157,6 +224,7 @@ function Composer({ destination, taskChannel, api, reply, send }: { destination:
     </div>}
     <div className="chat-compose-actions">
       {taskChannel && <Button type="button" variant="outline" className="chat-compose-mode" aria-pressed={task} disabled={busy} onClick={() => setTask(!task)}>{task ? "Write a message" : "New task"}</Button>}
+      {taskChannel && planCreated && !task && <Button type="button" variant="outline" disabled={busy} onClick={() => setPlanning(true)}>Plan tasks</Button>}
       <span className="chat-shortcut"><kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for a new line</span>
       <Button type="submit" disabled={busy || !value.trim()}>{busy ? "Sending…" : task ? "Create task" : reply ? "Reply" : "Send"}</Button>
     </div>
@@ -193,9 +261,7 @@ function TaskControls({ api, channel, task, peers }: { api: Api; channel: string
     <summary>Manage task</summary>
     <div className="chat-task-options">
       <label>Pickup <select value={assignment} disabled={busy} onChange={event => setAssignment(event.target.value)}>
-        <option value="">Manual</option><option value="any">Any enabled agent</option>
-        {peers.filter(peer => peer.can_respond).map(peer => <option key={peer.id} value={peer.id}>{peer.name ?? `Device ${short(peer.id)}`}</option>)}
-        {assignment && assignment !== "any" && !peers.some(peer => peer.can_respond && peer.id === assignment) && <option value={assignment} disabled>Unavailable device</option>}
+        <PickupOptions peers={peers} value={assignment} />
       </select></label>
       <Button type="button" variant="outline" size="sm" disabled={busy || assignment === (task.pickup ?? "")} onClick={() => void update("reassign", { pickup: assignment || null })}>Reassign</Button>
     </div>
@@ -508,7 +574,7 @@ export function Chat({ api }: { api: Api }) {
           <div ref={end} />
         </div>
         {activity && <label className="chat-channel-picker">Post to <select value={channel.id} onChange={event => setChannel(event.target.value)}>{channels.map(item => <option value={item.id} key={item.id}>{channelTitle(item.id)}</option>)}</select></label>}
-        <Composer key={`${channel.id}/${activity ? "activity" : peer?.id ?? ""}`} destination={destination} api={api} taskChannel={peer ? undefined : channel} send={async (text, createTask) => {
+        <Composer key={`${channel.id}/${activity ? "activity" : peer?.id ?? ""}`} destination={destination} api={api} taskChannel={peer ? undefined : channel} planCreated={id => setPane({ kind: "task", id, channel: channel.id })} send={async (text, createTask) => {
           if (createTask) {
             const result = await api<{ task: string }>("create_task", { channel: channel.id, text, ...createTask });
             setPane({ kind: "task", id: result.task, channel: channel.id });
@@ -526,6 +592,7 @@ export function Chat({ api }: { api: Api }) {
       <div className="chat-pane-body">
         {pane.kind === "task" ? task ? <>
           <div className="chat-task-meta"><TaskStatus task={task} /><span>Opened by {name(task.owner)}</span>{task.pickup && <span>{task.pickup === "any" ? "Any enabled agent" : `Assigned to ${name(task.pickup)}`}</span>}</div>
+          {!!task.labels?.length && <div className="chat-task-options">{task.labels.map(label => <Badge variant="outline" key={label}>{label}</Badge>)}</div>}
           <Text text={task.text} />
           {!!task.needs?.length && <div className="chat-task-options"><span>{task.waiting_for?.length ? "Waiting for" : "Depends on"}</span>{(task.waiting_for?.length ? task.waiting_for : task.needs).map(id => <Button key={id} type="button" variant="outline" size="sm" onClick={() => setPane({ ...pane, id })}>Task {short(id)}</Button>)}</div>}
           {task.owner === device && task.state.status !== "completed" && task.state.status !== "cancelled" && <TaskControls key={`${task.task}/${task.pickup}`} api={api} channel={pane.channel} task={task} peers={channels.find(channel => channel.id === pane.channel)?.peers ?? []} />}

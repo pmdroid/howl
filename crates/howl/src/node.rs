@@ -621,12 +621,21 @@ fn queue(
                 return Err(invalid("invalid chat length"));
             }
             let mut addressed = None;
-            if *command == b'C' && !text.starts_with(crate::task_threads::PREFIX) {
+            if *command == b'C' {
                 let roster = Channel::load(state, identity, channel)?;
-                let device = delivery
+                if text.starts_with(crate::task_threads::PREFIX) {
+                    if let Some(message) = crate::task_threads::existing_plan(
+                        delivery,
+                        &roster,
+                        identity.certificate().device_id(),
+                        text,
+                    )? {
+                        return Ok(format!("queued {}", hex::encode(message)));
+                    }
+                } else if let Some(device) = delivery
                     .responder_for_post(*channel, roster.epoch(), text)
-                    .map_err(io::Error::other)?;
-                if let Some(device) = device {
+                    .map_err(io::Error::other)?
+                {
                     let routed = channel_routing::addressed(device, text);
                     if routed.len() > CHAT_LIMIT {
                         return Err(invalid("Addressed channel message is too long."));

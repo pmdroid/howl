@@ -128,7 +128,14 @@ impl Worker {
         let store =
             node::open_delivery(&context.state, &directory, &context.identity.certificate())?;
         Ok(store
-            .next_task_pickup(thread.channel, thread.epoch, now, &authors, retry_after)
+            .next_task_pickup(
+                thread.channel,
+                thread.epoch,
+                now,
+                &authors,
+                &conversation.task_pickup_labels,
+                retry_after,
+            )
             .map_err(io::Error::other)?
             .map(|candidate| (thread, candidate)))
     }
