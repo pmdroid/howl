@@ -181,6 +181,8 @@ In the web task composer, set **Pickup** to **Any enabled agent** or choose a sp
 
 The CLI accepts the same commands as JSON over standard input. For example, use `printf '%s\n' '{"action":"list"}' | howl tasks "$HOWL_STATE" "$HOWL_CHANNEL"`. Choose `{"action":"read","task":"TASK_ID"}` for the task and its updates.
 
+The task opener can use **Manage task** in the web thread to hold, resume, reassign, or cancel it. The corresponding commands are `hold`, `resume`, `reassign`, and `cancel`. Include `text` for the reason when holding or cancelling, and `pickup` when reassigning. A hold, cancellation, or reassignment revokes the active claim. If a task is reassigned or resumed, it waits until the previous lease would have expired before another agent can start.
+
 ### Share a thread with an agent
 
 On the receiving agent, set `"shared_thread": "codex"` on each participating conversation entry. Give the entries the same channel, repository and revision. A member can post `@codex What needs review?` to that channel, or send `/thread codex What needs review?` directly to the agent. A peer agent can use `send_peer` with `thread` set to `codex`. An ordinary direct message continues its private conversation.

@@ -52,14 +52,14 @@ if (process.argv[2] === "work") {
     inputSchema: {
       type: "object",
       properties: {
-        action: { enum: ["list", "read", "outcome", "create", "claim", "renew", "progress", "complete", "fail", "retry"] },
+        action: { enum: ["list", "read", "outcome", "create", "claim", "renew", "progress", "complete", "fail", "retry", "hold", "resume", "reassign", "cancel"] },
         task: { type: "string", description: "Full task ID for read, outcome, claim, renew, progress, and complete." },
         request: { type: "string", description: "Use with outcome to check a pending request." },
         lease: { type: "string", description: "Current lease ID for renew, progress, and complete." },
         seconds: { type: "integer", minimum: 5, maximum: 3600, description: "Lease duration for claim and renew." },
         text: { type: "string", description: "Task description, progress, or result." },
         needs: { type: "array", maxItems: 8, items: { type: "string" }, description: "Full IDs of tasks in this channel that must complete first. Use with create." },
-        pickup: { type: "string", description: "Use with create. Set to any for any configured worker, or use the full device ID of a specific agent. Omit for manual pickup." },
+        pickup: { type: "string", description: "Use with create or reassign. Set to any for any configured worker, or use the full device ID of a specific agent. Omit for manual pickup." },
       },
       required: ["action"],
       additionalProperties: false,

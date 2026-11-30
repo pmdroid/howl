@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{DeliveryStore, Device, Error, Id, Result};
-use crate::task_threads::{Event, Status, dependencies};
+use crate::task_threads::{Event, Routing, Status, dependencies};
 
 pub(crate) struct Root {
     channel: Id,
@@ -21,10 +21,11 @@ impl Root {
         self.owner == actor
     }
 
-    pub(crate) fn permits_claim(&self, device: &Id) -> bool {
-        self.pickup.as_deref().is_none_or(|pickup| {
-            pickup == "any" || pickup.eq_ignore_ascii_case(&hex::encode(device))
-        })
+    pub(crate) fn routing(&self) -> Routing {
+        Routing {
+            pickup: self.pickup.clone(),
+            claim_after: 0,
+        }
     }
 }
 
@@ -85,17 +86,18 @@ impl DeliveryStore {
                 continue;
             }
             let root = self.task_root(channel, epoch, task)?;
-            if root.pickup.is_none() || !root.permits_claim(&self.local.device) {
-                continue;
-            }
-            match self.task_status(&root) {
-                Ok(Status::Ready) => {}
-                Ok(Status::Claimed { expires_at, .. }) if expires_at <= now => {}
-                Ok(_) => continue,
+            let (status, change) = match self.task_state(&root) {
+                Ok(state) => state,
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
-            }
-            if !self.task_unmet_needs(&root)?.is_empty() {
+            };
+            let routing = change.unwrap_or_else(|| root.routing());
+            if routing.pickup.is_none()
+                || !routing.permits_claim(&self.local.device)
+                || !status.available(now)
+                || routing.claim_after > now
+                || !self.task_unmet_needs(&root)?.is_empty()
+            {
                 continue;
             }
             let mut prerequisites = Vec::new();
@@ -150,7 +152,7 @@ impl DeliveryStore {
         })
     }
 
-    pub(crate) fn task_status(&self, root: &Root) -> Result<Status> {
+    pub(crate) fn task_state(&self, root: &Root) -> Result<(Status, Option<Routing>)> {
         let latest = self
             .connection
             .query_row(
@@ -162,9 +164,11 @@ impl DeliveryStore {
             )
             .optional()?;
         match latest {
-            None => Ok(Status::Ready),
+            None => Ok((Status::Ready, None)),
             Some(Some(body)) => match decode(&body)? {
-                Event::Applied { status, .. } => Ok(status),
+                Event::Applied {
+                    status, routing, ..
+                } => Ok((status, routing)),
                 _ => Err(Error::InvalidFrame),
             },
             Some(None) => Err(io::Error::new(
@@ -199,9 +203,9 @@ impl DeliveryStore {
         for prerequisite in &root.needs {
             let status = self
                 .task_root(root.channel, root.epoch, *prerequisite)
-                .and_then(|root| self.task_status(&root));
+                .and_then(|root| self.task_state(&root));
             match status {
-                Ok(Status::Completed { .. }) => {}
+                Ok((Status::Completed { .. }, _)) => {}
                 Ok(_) => pending.push(*prerequisite),
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                     pending.push(*prerequisite)
@@ -262,7 +266,12 @@ impl DeliveryStore {
         })?;
         for task in roots {
             let summary = self.task_summary(&self.task_root(channel, epoch, task?)?, now)?;
-            if !open || summary["state"]["status"] != "completed" {
+            if !open
+                || !matches!(
+                    summary["state"]["status"].as_str(),
+                    Some("completed" | "cancelled")
+                )
+            {
                 tasks.push(summary);
                 if tasks.len() == 32 {
                     break;
@@ -273,13 +282,10 @@ impl DeliveryStore {
     }
 
     fn task_summary(&self, root: &Root, now: u64) -> Result<Value> {
-        let status = self.task_status(root)?;
+        let (status, routing) = self.task_state(root)?;
+        let routing = routing.unwrap_or_else(|| root.routing());
         let waiting_for = self.task_unmet_needs(root)?;
-        let ready = match &status {
-            Status::Ready => true,
-            Status::Claimed { expires_at, .. } => *expires_at <= now,
-            Status::Completed { .. } | Status::Failed { .. } => false,
-        } && waiting_for.is_empty();
+        let ready = status.available(now) && routing.claim_after <= now && waiting_for.is_empty();
         Ok(json!({
             "task": hex::encode(root.task),
             "owner": hex::encode(root.owner.device),
@@ -288,7 +294,8 @@ impl DeliveryStore {
             "ready": ready,
             "needs": root.needs.iter().map(hex::encode).collect::<Vec<_>>(),
             "waiting_for": waiting_for.iter().map(hex::encode).collect::<Vec<_>>(),
-            "pickup": root.pickup,
+            "pickup": routing.pickup,
+            "claim_after": (routing.claim_after > now).then_some(routing.claim_after),
         }))
     }
 

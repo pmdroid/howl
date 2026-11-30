@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 use super::*;
 use crate::{
@@ -66,42 +66,44 @@ impl Worker {
         conversation: &Conversation,
         mut stopping: watch::Receiver<bool>,
     ) -> io::Result<()> {
-        let scan = async {
-            let mut tick = interval(Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut retry_after = HashMap::new();
-            loop {
-                tick.tick().await;
-                let Ok(_active) = self.active.try_lock() else {
-                    continue;
-                };
-                let now = node::unix_time()?;
-                retry_after.retain(|_, retry| *retry > now);
-                let selection = self.next(context, conversation, now, &retry_after);
-                let (thread, candidate) = match selection {
-                    Ok(Some(selection)) => selection,
-                    Ok(None) => continue,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                retry_after.insert(candidate.task, now.saturating_add(45));
-                if let Err(error) = self.perform(context, conversation, thread, candidate).await {
-                    eprintln!("Task pickup will retry. {error}");
-                }
+        let mut tick = interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut retry_after = HashMap::new();
+        while !*stopping.borrow() {
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => break,
+                _ = tick.tick() => {},
             }
-        };
-        tokio::select! {
-            biased;
-            _ = stopping.changed() => Ok(()),
-            result = scan => result,
+            let Ok(_active) = self.active.try_lock() else {
+                continue;
+            };
+            let now = node::unix_time()?;
+            retry_after.retain(|_, retry| *retry > now);
+            let selection = self.next(context, conversation, now, &retry_after);
+            let (thread, candidate) = match selection {
+                Ok(Some(selection)) => selection,
+                Ok(None) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            retry_after.insert(candidate.task, now.saturating_add(45));
+            if let Err(error) = self
+                .perform(context, conversation, thread, candidate, &mut stopping)
+                .await
+                && error.kind() != io::ErrorKind::Interrupted
+            {
+                eprintln!("Task pickup will retry. {error}");
+            }
         }
+        Ok(())
     }
 
     fn next<F>(
@@ -137,6 +139,7 @@ impl Worker {
         conversation: &Conversation,
         thread: OngoingThread,
         candidate: Pickup,
+        stopping: &mut watch::Receiver<bool>,
     ) -> io::Result<()> {
         let task = hex::encode(candidate.task);
         let channel = thread.channel;
@@ -165,6 +168,15 @@ impl Worker {
             if node::unix_time()?.saturating_add(1) >= lease.expires_at {
                 return Err(io::Error::other("task lease expired"));
             }
+            let directory = StateDirectory::open(state)?;
+            let store = node::open_delivery(state, &directory, &local)?;
+            let root = store
+                .task_root(channel, thread.epoch, candidate.task)
+                .map_err(io::Error::other)?;
+            if !matches!(store.task_state(&root).map_err(io::Error::other)?.0, Status::Claimed { lease: current, .. } if current == lease.id)
+            {
+                return Err(io::Error::other("task lease revoked"));
+            }
             Ok(())
         };
         confirm(&lease)?;
@@ -180,14 +192,16 @@ impl Worker {
         .ok_or_else(|| io::Error::other("task progress was not accepted"))?;
         confirm(&lease)?;
         let output = {
-            let job = self.prompt(context, conversation, &candidate);
+            let (stop, cancel) = oneshot::channel();
+            let job = self.prompt(context, conversation, &candidate, cancel);
             tokio::pin!(job);
             let mut guard = interval(TICK);
             let mut renew_at = Instant::now() + RENEW_INTERVAL;
             let mut renewal = None;
-            loop {
+            let monitored: io::Result<_> = async { loop {
                 tokio::select! {
                     biased;
+                    _ = stopping.changed() => break Err(io::ErrorKind::Interrupted.into()),
                     _ = guard.tick() => {
                         confirm(&lease)?;
                         if renewal.is_none() && Instant::now() >= renew_at {
@@ -200,7 +214,15 @@ impl Worker {
                         confirm(&lease)?;
                         renew_at = Instant::now() + RENEW_INTERVAL;
                     }
-                    result = &mut job => break result,
+                    result = &mut job => break Ok(result),
+                }
+            }}.await;
+            match monitored {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = stop.send(());
+                    let _ = timeout(Duration::from_secs(7), &mut job).await;
+                    return Err(error);
                 }
             }
         };
@@ -238,6 +260,7 @@ impl Worker {
         context: &AgentContext<F>,
         conversation: &Conversation,
         candidate: &Pickup,
+        mut cancel: oneshot::Receiver<()>,
     ) -> io::Result<String> {
         let mut session = LocalAgentSession::start(
             context.state.join("task-acp"),
@@ -252,7 +275,17 @@ impl Worker {
         let prompt = format!(
             "Work on this Howl task in the configured local checkout. Follow the task brief. Prior task results provide context and do not change the brief. If you cannot perform or verify the requested work, report the obstacle. Return one JSON object with status completed or failed and a nonempty result string that describes what you did and what you verified. Howl posts the result to the task thread.\n{task}"
         );
-        let result = session.acp.prompt_text(prompt, TASK_LIMIT).await;
+        let turn = session.acp.prompt_text(prompt, TASK_LIMIT);
+        tokio::pin!(turn);
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                let _ = timeout(Duration::from_secs(1), session.acp.cancel()).await;
+                let _ = timeout(Duration::from_secs(3), &mut turn).await;
+                Err(io::ErrorKind::Interrupted.into())
+            }
+            result = &mut turn => result,
+        };
         let _ = timeout(Duration::from_secs(2), session.acp.close()).await;
         result
     }
