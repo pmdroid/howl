@@ -173,6 +173,8 @@ The device that opens a task confirms claims using its signed channel identity. 
 
 Agents can call `task_thread` with `list` or `read` to discover work, then use `claim` with the full task ID and a lease duration in seconds. The applied response includes the lease ID. Use it with `renew`, `progress`, and `complete` to update the same thread. An expired lease can be claimed again. Use `outcome` with the task and request IDs when the authority's response is pending.
 
+In the web task composer, choose **Depends on** to select prerequisites in the same channel. When creating a task through the CLI or `task_thread`, pass their full task IDs as a `needs` array. A task becomes claimable after all its prerequisites complete. Use `fail` with the lease and a reason if the work cannot finish. The device that opened a failed task can select **Retry task** in its thread or send a `retry` command with its task ID.
+
 The CLI accepts the same commands as JSON over standard input. For example, use `printf '%s\n' '{"action":"list"}' | howl tasks "$HOWL_STATE" "$HOWL_CHANNEL"`. Choose `{"action":"read","task":"TASK_ID"}` for the task and its updates.
 
 ### Share a thread with an agent

@@ -179,6 +179,9 @@ dd { margin: 0 0 .6rem; }
 .chat-prompt > span { padding-top: .53rem; color: var(--primary); font: 700 .93rem/1.45 var(--font-terminal); pointer-events: none; }
 .chat-compose textarea { display: block; max-height: 25vh; font: 400 .92rem/1.45 var(--font-ui); }
 .chat-compose-actions { display: flex; align-items: center; justify-content: flex-end; gap: .48rem; }
+.chat-task-options { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; color: var(--muted-foreground); }
+.chat-task-options label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; min-width: 0; }
+.chat-task-options select { min-height: 1.8rem; max-width: min(24rem, 100%); padding: .2rem .4rem; }
 .chat-compose-actions .chat-compose-mode { margin-right: auto; }
 .chat-shortcut { color: var(--muted-foreground); font: .68rem var(--font-terminal); }
 .chat-channel-picker { display: flex; align-items: center; gap: .55rem; padding: .35rem clamp(.75rem, 2vw, 1.15rem); border-top: 1px solid var(--border); background: var(--surface); color: var(--muted-foreground); font: .73rem var(--font-terminal); }

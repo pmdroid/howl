@@ -131,6 +131,8 @@ async fn channel_task_lease_is_arbitrated_on_the_owner_and_updates_replicate() {
         channel,
         Command::Create {
             text: "Verify the encrypted task thread".into(),
+            needs: Vec::new(),
+            pickup: None,
         },
     )
     .await
@@ -180,6 +182,43 @@ async fn channel_task_lease_is_arbitrated_on_the_owner_and_updates_replicate() {
         .await
         .unwrap()
     }
+
+    let bob_id = hex::encode(certificates[1].device_id());
+    let dependent = task_threads::execute(
+        &paths[0],
+        channel,
+        Command::Create {
+            text: "Review the result".into(),
+            needs: vec![task.into()],
+            pickup: Some(bob_id.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let dependent = dependent["task"].as_str().unwrap();
+    let read_dependent = || Command::Read {
+        task: dependent.into(),
+    };
+    let claim_dependent = || Command::Claim {
+        task: dependent.into(),
+        seconds: 30,
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for path in &paths[1..] {
+            loop {
+                if let Ok(result) = task_threads::execute(path, channel, read_dependent()).await {
+                    assert_eq!(result["thread"]["ready"], false);
+                    assert_eq!(result["thread"]["waiting_for"][0], task);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let blocked = settle(&paths[1], channel, dependent, claim_dependent()).await;
+    assert_eq!(blocked["reason"], "task prerequisites are incomplete");
 
     let claim = || Command::Claim {
         task: task.into(),
@@ -254,6 +293,33 @@ async fn channel_task_lease_is_arbitrated_on_the_owner_and_updates_replicate() {
     assert_eq!(actions, ["claim", "renew", "progress", "complete"]);
     assert_eq!(updates[2]["text"], "Tests are running");
     assert_eq!(updates[3]["text"], "Result verified");
+    let wrong_agent = settle(&paths[2], channel, dependent, claim_dependent()).await;
+    assert_eq!(wrong_agent["reason"], "task is assigned to another device");
+    let claimed = settle(&paths[1], channel, dependent, claim_dependent()).await;
+    assert_eq!(claimed["status"]["holder"], bob_id);
+    let failed = settle(
+        &paths[1],
+        channel,
+        dependent,
+        Command::Fail {
+            task: dependent.into(),
+            lease: claimed["status"]["lease"].as_str().unwrap().into(),
+            text: "Review could not run".into(),
+        },
+    )
+    .await;
+    assert_eq!(failed["status"]["status"], "failed");
+    let retry = || Command::Retry {
+        task: dependent.into(),
+    };
+    assert_eq!(
+        settle(&paths[1], channel, dependent, retry()).await["event"],
+        "rejected"
+    );
+    assert_eq!(
+        settle(&paths[0], channel, dependent, retry()).await["status"]["status"],
+        "ready"
+    );
 }
 
 #[tokio::test]

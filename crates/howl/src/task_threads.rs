@@ -30,6 +30,10 @@ pub enum Command {
     },
     Create {
         text: String,
+        #[serde(default)]
+        needs: Vec<String>,
+        #[serde(default)]
+        pickup: Option<String>,
     },
     Claim {
         task: String,
@@ -50,6 +54,14 @@ pub enum Command {
         lease: String,
         text: String,
     },
+    Fail {
+        task: String,
+        lease: String,
+        text: String,
+    },
+    Retry {
+        task: String,
+    },
 }
 
 impl Command {
@@ -68,11 +80,14 @@ impl Command {
                 duration(*seconds)?;
                 task
             }
-            Self::Progress { task, lease, text } | Self::Complete { task, lease, text } => {
+            Self::Progress { task, lease, text }
+            | Self::Complete { task, lease, text }
+            | Self::Fail { task, lease, text } => {
                 id(lease)?;
                 note(text)?;
                 task
             }
+            Self::Retry { task } => task,
             _ => return Err(invalid("expected a task mutation")),
         };
         id(task)
@@ -91,6 +106,9 @@ pub(crate) enum Status {
     Completed {
         holder: String,
     },
+    Failed {
+        holder: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -100,6 +118,8 @@ pub(crate) enum Action {
     Renew,
     Progress,
     Complete,
+    Fail,
+    Retry,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -107,6 +127,10 @@ pub(crate) enum Action {
 pub(crate) enum Event {
     Open {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        needs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pickup: Option<String>,
     },
     Request {
         command: Command,
@@ -130,7 +154,15 @@ impl Event {
     pub(crate) fn decode(text: &str) -> Option<Self> {
         let event: Self = serde_json::from_str(text.strip_prefix(PREFIX)?).ok()?;
         match &event {
-            Self::Open { text } => note(text).ok()?,
+            Self::Open {
+                text,
+                needs,
+                pickup,
+            } => {
+                note(text).ok()?;
+                dependencies(needs).ok()?;
+                pickup_target(pickup.as_deref()).ok()?;
+            }
             Self::Request { command } => {
                 command.mutation().ok()?;
             }
@@ -193,6 +225,25 @@ fn note(text: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn dependencies(needs: &[String]) -> io::Result<Vec<Id>> {
+    if needs.len() > 8 {
+        return Err(invalid("a task can have at most eight prerequisites"));
+    }
+    let mut ids = Vec::new();
+    for need in needs {
+        let need = id(need)?;
+        if ids.contains(&need) {
+            return Err(invalid("task prerequisites must be distinct"));
+        }
+        ids.push(need);
+    }
+    Ok(ids)
+}
+
+fn pickup_target(pickup: Option<&str>) -> io::Result<Option<Id>> {
+    pickup.filter(|target| *target != "any").map(id).transpose()
+}
+
 fn duration(seconds: u64) -> io::Result<()> {
     if !(5..=3600).contains(&seconds) {
         return Err(invalid("lease must be between 5 and 3600 seconds"));
@@ -245,11 +296,32 @@ pub async fn execute(state: &Path, channel: Id, command: Command) -> io::Result<
                 None => json!({"task": task, "request": request, "status": "pending"}),
             })
         }
-        Command::Create { text } => {
+        Command::Create {
+            text,
+            needs,
+            pickup,
+        } => {
             note(&text)?;
+            let needs = dependencies(&needs)?;
+            for prerequisite in &needs {
+                store
+                    .task_root(channel, epoch, *prerequisite)
+                    .map_err(io::Error::other)?;
+            }
+            let target = pickup_target(pickup.as_deref())?;
+            if target.is_some_and(|target| !node::can_respond(&roster, &target)) {
+                return Err(invalid(
+                    "the assigned agent must be a channel member with send and receive access",
+                ));
+            }
+            let pickup = target.map(hex::encode).or(pickup);
             drop(store);
-            let receipt =
-                node::send_channel(state, channel, &Event::Open { text }.encode()?).await?;
+            let event = Event::Open {
+                text,
+                needs: needs.into_iter().map(hex::encode).collect(),
+                pickup,
+            };
+            let receipt = node::send_channel(state, channel, &event.encode()?).await?;
             Ok(json!({"task": receipt_id(&receipt)?, "owner": sender}))
         }
         command => {
@@ -337,7 +409,24 @@ pub(crate) fn apply(
                 .task_root(request.channel, request.epoch, task)
                 .map_err(io::Error::other)?;
             match store.task_status(&root) {
-                Ok(status) => decide(command, status, actor, request.message, now),
+                Ok(status) => {
+                    if matches!(command, Command::Retry { .. }) && !root.opened_by(actor) {
+                        Err(invalid("only the task opener can retry it"))
+                    } else if matches!(command, Command::Claim { .. })
+                        && !store
+                            .task_unmet_needs(&root)
+                            .map_err(io::Error::other)?
+                            .is_empty()
+                    {
+                        Err(invalid("task prerequisites are incomplete"))
+                    } else if matches!(command, Command::Claim { .. })
+                        && !root.permits_claim(&actor.device)
+                    {
+                        Err(invalid("task is assigned to another device"))
+                    } else {
+                        decide(command, status, actor, request.message, now)
+                    }
+                }
                 Err(crate::delivery::Error::Io(error))
                     if error.kind() == io::ErrorKind::NotFound =>
                 {
@@ -380,7 +469,9 @@ fn decide(
     match command {
         Command::Claim { seconds, .. } => {
             match status {
-                Status::Completed { .. } => return Err(invalid("task is already completed")),
+                Status::Completed { .. } | Status::Failed { .. } => {
+                    return Err(invalid("task is already closed"));
+                }
                 Status::Claimed { expires_at, .. } if expires_at > now => {
                     return Err(invalid("task already has an active lease"));
                 }
@@ -396,9 +487,14 @@ fn decide(
                 None,
             ))
         }
+        Command::Retry { .. } if matches!(status, Status::Failed { .. }) => {
+            Ok((Action::Retry, Status::Ready, None))
+        }
+        Command::Retry { .. } => Err(invalid("only failed tasks can be retried")),
         Command::Renew { ref lease, .. }
         | Command::Progress { ref lease, .. }
-        | Command::Complete { ref lease, .. } => {
+        | Command::Complete { ref lease, .. }
+        | Command::Fail { ref lease, .. } => {
             let Status::Claimed {
                 holder: current,
                 lease: ticket,
@@ -423,6 +519,9 @@ fn decide(
                 Command::Progress { text, .. } => Ok((Action::Progress, status, Some(text))),
                 Command::Complete { text, .. } => {
                     Ok((Action::Complete, Status::Completed { holder }, Some(text)))
+                }
+                Command::Fail { text, .. } => {
+                    Ok((Action::Fail, Status::Failed { holder }, Some(text)))
                 }
                 _ => unreachable!(),
             }

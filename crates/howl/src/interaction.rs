@@ -171,7 +171,7 @@ impl From<ChannelEvent> for Event {
         let mut message = Message::from(event.message);
         if event.recipient.is_none() && message.integration.is_none() && message.role.is_none() {
             match crate::task_threads::Event::decode(&message.text) {
-                Some(crate::task_threads::Event::Open { text }) => {
+                Some(crate::task_threads::Event::Open { text, .. }) => {
                     message.role = Some("task");
                     message.text = format!("Task {}\n{text}", message.message);
                 }
@@ -185,6 +185,8 @@ impl From<ChannelEvent> for Event {
                         Action::Renew => "lease renewed",
                         Action::Progress => "progress",
                         Action::Complete => "completed",
+                        Action::Fail => "failed",
+                        Action::Retry => "retried",
                     };
                     let header = format!("Task {} · {label}", &task[..10]);
                     message.in_reply_to = Some(task);

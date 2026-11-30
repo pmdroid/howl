@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{DeliveryStore, Device, Error, Id, Result};
-use crate::task_threads::{Event, Status};
+use crate::task_threads::{Event, Status, dependencies};
 
 pub(crate) struct Root {
     channel: Id,
@@ -12,6 +12,20 @@ pub(crate) struct Root {
     task: Id,
     owner: Device,
     text: String,
+    needs: Vec<Id>,
+    pickup: Option<String>,
+}
+
+impl Root {
+    pub(crate) fn opened_by(&self, actor: Device) -> bool {
+        self.owner == actor
+    }
+
+    pub(crate) fn permits_claim(&self, device: &Id) -> bool {
+        self.pickup.as_deref().is_none_or(|pickup| {
+            pickup == "any" || pickup.eq_ignore_ascii_case(&hex::encode(device))
+        })
+    }
 }
 
 pub(crate) struct Pending {
@@ -55,7 +69,12 @@ impl DeliveryStore {
             )
             .into());
         };
-        let Event::Open { text } = decode(&body)? else {
+        let Event::Open {
+            text,
+            needs,
+            pickup,
+        } = decode(&body)?
+        else {
             return Err(Error::InvalidFrame);
         };
         Ok(Root {
@@ -64,6 +83,8 @@ impl DeliveryStore {
             task,
             owner: Device::decode(owner),
             text,
+            needs: dependencies(&needs)?,
+            pickup,
         })
     }
 
@@ -109,6 +130,24 @@ impl DeliveryStore {
             )
             .optional()?;
         answer.as_deref().map(decode).transpose()
+    }
+
+    pub(crate) fn task_unmet_needs(&self, root: &Root) -> Result<Vec<Id>> {
+        let mut pending = Vec::new();
+        for prerequisite in &root.needs {
+            let status = self
+                .task_root(root.channel, root.epoch, *prerequisite)
+                .and_then(|root| self.task_status(&root));
+            match status {
+                Ok(Status::Completed { .. }) => {}
+                Ok(_) => pending.push(*prerequisite),
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    pending.push(*prerequisite)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(pending)
     }
 
     pub(crate) fn pending_tasks(&self, after: i64) -> Result<Vec<Pending>> {
@@ -173,17 +212,21 @@ impl DeliveryStore {
 
     fn task_summary(&self, root: &Root, now: u64) -> Result<Value> {
         let status = self.task_status(root)?;
+        let waiting_for = self.task_unmet_needs(root)?;
         let ready = match &status {
             Status::Ready => true,
             Status::Claimed { expires_at, .. } => *expires_at <= now,
-            Status::Completed { .. } => false,
-        };
+            Status::Completed { .. } | Status::Failed { .. } => false,
+        } && waiting_for.is_empty();
         Ok(json!({
             "task": hex::encode(root.task),
             "owner": hex::encode(root.owner.device),
             "text": root.text,
             "state": status,
             "ready": ready,
+            "needs": root.needs.iter().map(hex::encode).collect::<Vec<_>>(),
+            "waiting_for": waiting_for.iter().map(hex::encode).collect::<Vec<_>>(),
+            "pickup": root.pickup,
         }))
     }
 
