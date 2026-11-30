@@ -632,9 +632,11 @@ fn queue(
                     )? {
                         return Ok(format!("queued {}", hex::encode(message)));
                     }
-                } else if let Some(device) = delivery
-                    .responder_for_post(*channel, roster.epoch(), text)
-                    .map_err(io::Error::other)?
+                } else if crate::attachments::chunk(text).is_none()
+                    && !crate::attachments::is_notice(text)
+                    && let Some(device) = delivery
+                        .responder_for_post(*channel, roster.epoch(), text)
+                        .map_err(io::Error::other)?
                 {
                     let routed = channel_routing::addressed(device, text);
                     if routed.len() > CHAT_LIMIT {
@@ -1152,6 +1154,12 @@ fn queue_frame(
             &recipients,
             attribution.actor,
         ),
+        None if matches!(&body, Body::Chat(text) if crate::attachments::chunk(text).is_some()) => {
+            let Body::Chat(text) = &body else {
+                unreachable!()
+            };
+            howl_envelope::seal_file_chunk(routing, text, &signer, &recipients, !direct)
+        }
         None if selected || (!direct && recipients.len() == 1) => {
             howl_envelope::seal_channel(routing, body.clone(), &signer, &recipients)
         }
@@ -1366,6 +1374,9 @@ pub(crate) fn accept_envelope(
     if mailbox && unverified.intent == howl_envelope::Intent::ReplyActivity {
         return Err(invalid("reply activity is live only"));
     }
+    if mailbox && unverified.intent.is_file_chunk() {
+        return Err(invalid("file chunks use mesh delivery"));
+    }
     let roster = Channel::load(state, identity, &unverified.routing.channel)?;
     let wake = unverified.intent.is_wake();
     let permission = if unverified.intent.requires_wake_permission() {
@@ -1448,6 +1459,7 @@ pub(crate) fn accept_envelope(
         .map_err(io::Error::other)?;
     let metadata = frame(opened.metadata);
     let payload = match &opened.body {
+        Body::Chat(text) if opened.metadata.intent.is_file_chunk() => Payload::FileChunk(text),
         Body::Chat(text) => Payload::Chat(text),
         Body::Wake { session, text } => Payload::Wake {
             target: *session,

@@ -116,6 +116,7 @@ impl Frame {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Payload<'a> {
     Chat(&'a str),
+    FileChunk(&'a str),
     Wake { target: Id, text: &'a str },
     CancelWake { wake: Id },
     ReplyActivity { in_reply_to: Id },
@@ -684,6 +685,10 @@ impl DeliveryStore {
                 8
             } else if responder.is_some() {
                 9
+            } else if integration.is_none()
+                && matches!(&body, Body::Chat(text) if crate::attachments::chunk(text).is_some())
+            {
+                crate::attachments::KIND
             } else {
                 1
             };
@@ -762,11 +767,18 @@ impl DeliveryStore {
                  LEFT JOIN peer_routes p ON p.device = r.device
                  WHERE (?1 IS NULL OR c.channel = ?1) AND r.acknowledged = 0 AND r.due <= ?2
                  AND o.frame IS NOT NULL AND (o.expires = ?3 OR o.expires > ?2)
-                 ORDER BY r.due, o.id, r.device LIMIT ?4",
+                 ORDER BY substr(o.frame, 2, 1) IN (?5, ?6), r.due, o.id, r.device LIMIT ?4",
             )?;
             statement
                 .query_map(
-                    params![channel, now.to_be_bytes(), ZERO_TIME, limit.min(256) as u32],
+                    params![
+                        channel,
+                        now.to_be_bytes(),
+                        ZERO_TIME,
+                        limit.min(256) as u32,
+                        [howl_envelope::Intent::FileChunk as u8],
+                        [howl_envelope::Intent::ChannelFileChunk as u8]
+                    ],
                     |row| {
                         Ok((
                             row.get::<_, i64>(0)?,
@@ -931,6 +943,10 @@ impl DeliveryStore {
                 if frame.expires_at == 0 && !body.is_empty() && body.len() <= 65_536 =>
             {
                 (1, None, body, None)
+            }
+            Payload::FileChunk(body) if integration.is_none() && frame.expires_at == 0 => {
+                let (file, _, _) = crate::attachments::chunk(body).ok_or(Error::InvalidFrame)?;
+                (crate::attachments::KIND, Some(file), body, None)
             }
             Payload::Wake { target, text } if frame.expires_at != 0 && text.len() <= 65_504 => {
                 let kind = if matches!(time, AdmissionTime::MailboxHistory(_)) {
@@ -1213,14 +1229,21 @@ impl DeliveryStore {
         )?;
         tx.execute(
             "UPDATE inbox SET body = NULL WHERE substr(stream, 1, 32) = ?1
-             AND ((kind IN (1, 3, 4) AND received < ?2) OR (kind = 2 AND (epoch < ?3 OR expires <= ?4)))",
-            params![channel, old_chat, epoch, now],
+             AND ((kind IN (1, 3, 4, ?5) AND received < ?2) OR (kind = 2 AND (epoch < ?3 OR expires <= ?4)))",
+            params![channel, old_chat, epoch, now, crate::attachments::KIND],
         )?;
         tx.execute(
             "UPDATE inbox SET frame = NULL WHERE substr(stream, 1, 32) = ?1
-             AND (epoch < ?2 OR (expires <> ?3 AND expires <= ?4))
+             AND (epoch < ?2 OR (expires <> ?3 AND expires <= ?4) OR (kind = ?5 AND received < ?6))
              AND NOT EXISTS (SELECT 1 FROM conflicts WHERE inbox_id = inbox.id)",
-            params![channel, epoch, ZERO_TIME, now],
+            params![
+                channel,
+                epoch,
+                ZERO_TIME,
+                now,
+                crate::attachments::KIND,
+                old_chat
+            ],
         )?;
         tx.execute(
             "UPDATE outbox SET frame = NULL WHERE substr(stream, 1, 32) = ?1

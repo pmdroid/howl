@@ -1,4 +1,5 @@
 mod api;
+mod files;
 
 use std::{
     io::{self, Write},
@@ -27,6 +28,7 @@ struct Web {
     origin: String,
     approvals_only: bool,
     secret: Zeroizing<[u8; 32]>,
+    files: tokio::sync::Semaphore,
 }
 
 pub async fn run(directory: &Path, port: u16, open: bool) -> io::Result<()> {
@@ -57,6 +59,7 @@ pub async fn run(directory: &Path, port: u16, open: bool) -> io::Result<()> {
         origin,
         approvals_only,
         secret,
+        files: tokio::sync::Semaphore::new(2),
     });
     let app = Router::new()
         .route(
@@ -86,6 +89,8 @@ pub async fn run(directory: &Path, port: u16, open: bool) -> io::Result<()> {
             get(|| async { asset("text/plain; charset=utf-8", LICENSE) }),
         )
         .route("/api", post(api::command))
+        .route("/api/files/upload", post(files::upload))
+        .route("/api/files/read", post(files::read))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn_with_state(Arc::clone(&web), guard))
         .with_state(web);
@@ -142,12 +147,15 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
 
 async fn guard(State(web): State<Arc<Web>>, request: Request, next: Next) -> Response {
     let headers = request.headers();
-    let is_api = request.uri().path() == "/api";
+    let path = request.uri().path();
+    let is_file = path.starts_with("/api/");
+    let is_api = path == "/api" || is_file;
     let origin = single(headers, header::ORIGIN);
     let mut response = if single(headers, header::HOST) != Some(web.authority.as_bytes())
         || (headers.contains_key(header::ORIGIN) && origin != Some(web.origin.as_bytes()))
         || (is_api && request.method() != Method::POST)
         || (is_api && origin != Some(web.origin.as_bytes()))
+        || (is_file && web.approvals_only)
     {
         StatusCode::FORBIDDEN.into_response()
     } else if is_api && !authenticated(headers, &web.secret) {
@@ -162,7 +170,7 @@ async fn guard(State(web): State<Arc<Web>>, request: Request, next: Next) -> Res
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap()),
         (
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; frame-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                 .parse()
                 .unwrap(),
         ),

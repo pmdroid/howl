@@ -22,6 +22,7 @@ fn event(cursor: u64, text: &str) -> Event {
             in_reply_to: Some(hex::encode([6u8; 32])),
             context_digest: None,
             responder: None,
+            attachment: None,
         },
     }
 }

@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS inbox (
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_message ON inbox(substr(stream, 1, 96), message);
 CREATE INDEX IF NOT EXISTS inbox_channel_events ON inbox(substr(stream, 1, 32), id)
     WHERE body IS NOT NULL AND kind IN (1, 3, 4);
+CREATE INDEX IF NOT EXISTS inbox_attachment_chunks ON inbox(target, substr(stream, 1, 96), epoch)
+    WHERE kind = 10 AND body IS NOT NULL;
 CREATE TABLE IF NOT EXISTS web_channel_reads (
     channel BLOB PRIMARY KEY,
     seen INTEGER NOT NULL

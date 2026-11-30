@@ -47,6 +47,48 @@ const MESSAGES: &str = "
     )";
 
 impl DeliveryStore {
+    pub(crate) fn read_attachment(
+        &self,
+        cursor: u64,
+        file: &crate::attachments::Attachment,
+    ) -> Result<Option<Vec<u8>>> {
+        use crate::attachments::{CHUNK_SIZE, KIND, chunk, decode_chunk};
+
+        let cursor = i64::try_from(cursor).map_err(|_| Error::InvalidFrame)?;
+        let mut statement = self.connection.prepare(
+            "SELECT i.body FROM inbox m JOIN channel_event_addresses a ON a.cursor = m.id
+             JOIN inbox i ON substr(i.stream, 1, 96) = substr(m.stream, 1, 96) AND i.epoch = m.epoch
+             JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = a.outbound AND e.recipient IS a.recipient
+             WHERE m.id = ?1 AND i.target = ?2 AND i.kind = ?3 AND i.body IS NOT NULL ORDER BY i.id",
+        )?;
+        let count = file.size.div_ceil(CHUNK_SIZE);
+        let mut present = vec![false; count];
+        let mut bytes = vec![0; file.size];
+        let mut rows = statement.query(params![cursor, file.id(), KIND])?;
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            let Some((_, index, encoded)) = chunk(body) else {
+                continue;
+            };
+            if index >= count || present[index] {
+                continue;
+            }
+            let start = index * CHUNK_SIZE;
+            let part = &mut bytes[start..(start + CHUNK_SIZE).min(file.size)];
+            if let Some(decoded) = decode_chunk(encoded).filter(|value| value.len() == part.len()) {
+                part.copy_from_slice(&decoded);
+                present[index] = true;
+            }
+        }
+        if !present.into_iter().all(|part| part) {
+            return Ok(None);
+        }
+        if !file.matches(&bytes) {
+            return Err(Error::InvalidFrame);
+        }
+        Ok(Some(bytes))
+    }
+
     pub(crate) fn channel_unread(&self, channel: Id) -> Result<Option<u64>> {
         let latest: Option<i64> = self.connection.query_row(
             &format!(
@@ -400,7 +442,13 @@ pub(super) fn record_outbound(
             let (target, text) = super::channel_routing::split(text);
             (chat_kind, target, text)
         }
-        Body::Chat(text) => (chat_kind, None, *text),
+        Body::Chat(text) => (
+            chat_kind,
+            (chat_kind == crate::attachments::KIND)
+                .then(|| crate::attachments::chunk(text).map(|(file, _, _)| file))
+                .flatten(),
+            *text,
+        ),
         Body::AgentReply(reply) => (3, None, reply.text),
         Body::Wake { session, text } => (4, Some(*session), *text),
         Body::CancelWake { .. } | Body::ReplyActivity { .. } => return Err(Error::InvalidFrame),
