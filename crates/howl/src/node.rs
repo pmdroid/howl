@@ -2004,8 +2004,13 @@ mod integration_tests {
             1
         );
 
+        let markdown = "# Encrypted plan sample\n\n1. Add a test.";
         agent_store
-            .finish_ongoing(input.id, "hello back", true)
+            .finish_ongoing(
+                input.id,
+                &format!("Plan ready.\n:howl-plan/v1\n{markdown}"),
+                true,
+            )
             .unwrap();
         let reply = agent_store.pending_ongoing(thread.scope).unwrap().unwrap();
         queue_ongoing_reply(&agent, &responder, &mut agent_store, thread, "-", &reply).unwrap();
@@ -2018,6 +2023,12 @@ mod integration_tests {
                 (metadata.intent == Intent::AgentReply).then_some((frame, metadata))
             })
             .unwrap();
+        assert!(
+            !reply
+                .frame
+                .windows(markdown.len())
+                .any(|window| window == markdown.as_bytes())
+        );
         accept_envelope(
             &client,
             &human,
@@ -2027,6 +2038,18 @@ mod integration_tests {
             EnvelopeSource::Peer(&responder_cert),
         )
         .unwrap();
+        let plans = serde_json::to_value(
+            human_store
+                .thread_plans(
+                    thread.channel,
+                    Some((device_for(&client, &human_cert).unwrap(), peer)),
+                    input.message,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plans["document"]["markdown"], markdown);
         assert_eq!(
             human_store
                 .reply_activity_until(thread.channel, peer, now)

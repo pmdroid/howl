@@ -2,6 +2,7 @@ use howl_envelope::{AgentReply, AgentRole, Body, inspect_single_recipient_unveri
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{DeliveryStore, Device, Error, Id, Result, WakeClaim};
+use crate::{interaction::CHAT_REPLY, thread_plans::History};
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct ChannelMessage {
@@ -259,6 +260,56 @@ impl DeliveryStore {
         })
     }
 
+    pub(crate) fn thread_plans(
+        &self,
+        channel: Id,
+        direct: Option<(Device, Device)>,
+        root: Id,
+        revision: Option<Id>,
+    ) -> Result<History> {
+        if direct.is_some_and(|(local, peer)| local != self.local || local == peer) {
+            return Err(Error::Device);
+        }
+        let (local, peer) = direct
+            .map(|(local, peer)| (local.encode(), peer.encode()))
+            .unzip();
+        let mut statement = self.connection.prepare(
+            "WITH RECURSIVE messages(cursor, message, parent, kind) AS MATERIALIZED (
+                SELECT i.id, lower(hex(i.message)), CASE
+                    WHEN i.kind = 3 THEN lower(hex(a.in_reply_to))
+                    WHEN i.kind = 1 AND substr(i.body, 1, length(?5)) = ?5
+                        AND substr(i.body, length(?5) + 65, 1) = char(10)
+                    THEN substr(i.body, length(?5) + 1, 64) END, i.kind
+                FROM inbox i JOIN channel_event_addresses e ON e.cursor = i.id
+                LEFT JOIN agent_replies a ON a.cursor = i.id
+                WHERE substr(i.stream, 1, 32) = ?1 AND i.body IS NOT NULL AND i.kind IN (1, 3, 4)
+                    AND ((?2 IS NULL AND e.recipient IS NULL)
+                      OR (e.outbound = 1 AND e.recipient = ?2)
+                      OR (e.outbound = 0 AND e.recipient = ?3 AND substr(i.stream, 33, 64) = ?2))
+            ), thread AS (
+                SELECT * FROM messages WHERE message = ?4
+                UNION
+                SELECT m.* FROM messages m JOIN thread t ON m.parent = t.message
+            )
+            SELECT i.message, substr(i.stream, 65, 32), i.received, i.body
+            FROM thread t JOIN inbox i ON i.id = t.cursor
+            WHERE t.kind = 3 ORDER BY i.id DESC",
+        )?;
+        let mut rows =
+            statement.query(params![channel, peer, local, hex::encode(root), CHAT_REPLY])?;
+        let mut history = History::default();
+        while let Some(row) = rows.next()? {
+            history.push(
+                row.get(0)?,
+                row.get(1)?,
+                u64::from_be_bytes(row.get(2)?),
+                row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?,
+                revision,
+            );
+        }
+        Ok(history)
+    }
+
     pub(crate) fn reply_activity_until(
         &self,
         channel: Id,
@@ -456,4 +507,135 @@ fn read(row: &Row<'_>) -> rusqlite::Result<ChannelMessage> {
         integration: row.get("integration_actor")?,
         responder: if kind == 1 { row.get(9)? } else { None },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_history_stays_inside_its_thread_and_audience() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Device {
+            account: [1; 32],
+            device: [2; 32],
+        };
+        let peer = Device {
+            account: [1; 32],
+            device: [3; 32],
+        };
+        let other = Device {
+            account: [1; 32],
+            device: [4; 32],
+        };
+        let channel: Id = [5; 32];
+        let store =
+            DeliveryStore::open(&directory.path().join("history.db"), &[6; 32], local).unwrap();
+        let insert = |message: u8,
+                      sender: Device,
+                      recipient: Option<Device>,
+                      parent: Option<Id>,
+                      text: &str| {
+            let stream = [channel, sender.account, sender.device, [0; 32]];
+            store.connection.execute(
+                "INSERT INTO inbox (stream, message, sequence, epoch, received, expires, digest, kind, body)
+                 VALUES (?1, ?2, ?3, ?4, ?3, ?4, ?2, ?5, ?6)",
+                params![stream.as_flattened(), [message; 32], u64::from(message).to_be_bytes(), [0_u8; 8],
+                    if parent.is_some() { 3 } else { 1 }, text],
+            ).unwrap();
+            let cursor = store.connection.last_insert_rowid();
+            store.connection.execute(
+                "INSERT INTO channel_event_addresses (cursor, outbound, recipient) VALUES (?1, ?2, ?3)",
+                params![cursor, sender == local, recipient.map(Device::encode)],
+            ).unwrap();
+            if let Some(in_reply_to) = parent {
+                record_agent_reply(
+                    &store.connection,
+                    cursor,
+                    AgentReply {
+                        agent: [8; 32],
+                        role: AgentRole::default(),
+                        in_reply_to,
+                        context_digest: [9; 32],
+                        text,
+                    },
+                )
+                .unwrap();
+            }
+        };
+        let root = [1; 32];
+        let first = "Draft ready.\n:howl-plan/v1\n# First draft";
+        let second = "Tests added.\n:howl-plan/v1\n# Revised plan";
+        insert(1, local, Some(peer), None, "Plan the work");
+        insert(2, peer, Some(local), Some(root), first);
+        insert(
+            3,
+            local,
+            Some(peer),
+            None,
+            &format!("{CHAT_REPLY}{}\nAdd tests", hex::encode(root)),
+        );
+        insert(4, peer, Some(local), Some([3; 32]), second);
+        insert(
+            5,
+            peer,
+            None,
+            Some(root),
+            "Wrong audience.\n:howl-plan/v1\n# Public text",
+        );
+        insert(
+            6,
+            other,
+            Some(local),
+            Some(root),
+            "Wrong peer.\n:howl-plan/v1\n# Other DM",
+        );
+        insert(7, local, Some(peer), None, "Unrelated request");
+        insert(8, peer, Some(local), Some([7; 32]), first);
+        insert(9, local, None, None, "Public request");
+        insert(10, peer, None, Some([9; 32]), first);
+
+        let direct = Some((local, peer));
+        let latest =
+            serde_json::to_value(store.thread_plans(channel, direct, root, None).unwrap()).unwrap();
+        assert_eq!(latest["revisions"].as_array().unwrap().len(), 2);
+        assert_eq!(latest["revisions"][0]["update"], "Tests added.");
+        assert_eq!(latest["document"]["markdown"], "# Revised plan");
+        let old = serde_json::to_value(
+            store
+                .thread_plans(channel, direct, root, Some([2; 32]))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(old["document"]["markdown"], "# First draft");
+        assert!(
+            store
+                .thread_plans(channel, direct, root, Some([8; 32]))
+                .unwrap()
+                .document
+                .is_none()
+        );
+        assert!(
+            store
+                .thread_plans(channel, None, root, None)
+                .unwrap()
+                .revisions
+                .is_empty()
+        );
+        assert!(
+            store
+                .thread_plans(channel, Some((local, other)), root, None)
+                .unwrap()
+                .revisions
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .thread_plans(channel, None, [9; 32], None)
+                .unwrap()
+                .revisions
+                .len(),
+            1
+        );
+    }
 }

@@ -42,6 +42,12 @@ pub(super) enum Command {
         peer: Option<String>,
         after: u64,
     },
+    ThreadPlans {
+        channel: String,
+        peer: Option<String>,
+        root: String,
+        revision: Option<String>,
+    },
     ChatRead {
         channel: String,
         through: u64,
@@ -440,6 +446,10 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
                 } else if message.role.is_none() {
                     let body = crate::interaction::chat_without_skills(&message.text);
                     message.text = body.strip_prefix(":ask ").unwrap_or(body).to_owned();
+                } else if message.role == Some("agent")
+                    && let Some((update, _)) = crate::thread_plans::attachment(&message.text)
+                {
+                    message.text = update.to_owned();
                 }
                 true
             });
@@ -451,6 +461,17 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
                 "gap": page.gap, "reply_activity_until": page.reply_activity_until, "channel_reply_activity": responders}),
             )
         }
+        Command::ThreadPlans {
+            channel,
+            peer,
+            root,
+            revision,
+        } => Ok(json!(interaction.thread_plans(
+            id(&channel)?,
+            peer.as_deref().map(id).transpose()?,
+            id(&root)?,
+            revision.as_deref().map(id).transpose()?,
+        )?)),
         Command::Create { peers } => {
             let peers = peers
                 .iter()

@@ -42,6 +42,7 @@ mod remote_mcp_handler;
 pub use remote_mcp_handler::serve_gateway;
 
 pub mod task_threads;
+mod thread_plans;
 pub mod tui;
 pub mod workflow;
 

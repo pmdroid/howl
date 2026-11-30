@@ -4,6 +4,7 @@ import { Button } from "./components/ui/button";
 import { Badge } from "./components/ui/badge";
 import { Input } from "./components/ui/input";
 import { Textarea } from "./components/ui/textarea";
+import { ThreadPlan, type PlanHistory } from "./thread-plan";
 
 type Api = <T>(action: string, fields?: Record<string, unknown>) => Promise<T>;
 type Peer = { id: string; name: string | null; can_respond?: boolean };
@@ -25,7 +26,7 @@ const time = (seconds: number) => new Date(seconds * 1000).toLocaleTimeString([]
 const problem = (reason: unknown) => reason instanceof Error ? reason.message : "Howl could not complete the request.";
 const taskLabels = (value: string) => value.split(",").map(label => label.trim()).filter(Boolean);
 
-function usePoll<T>(load: () => Promise<T>, key: string, delay: number, revision = 0) {
+function usePoll<T>(load: () => Promise<T>, key: string, delay: number, revision: number | string = 0) {
   const [snapshot, setSnapshot] = useState<{ key: string; data?: T; error?: string }>();
   const read = useRef(load);
   read.current = load;
@@ -40,7 +41,7 @@ function usePoll<T>(load: () => Promise<T>, key: string, delay: number, revision
       } catch (reason) {
         if (active) setSnapshot(previous => ({ key, data: previous?.key === key ? previous.data : undefined, error: problem(reason) }));
       }
-      if (active) timer = window.setTimeout(update, delay);
+      if (active && delay) timer = window.setTimeout(update, delay);
     };
     void update();
     return () => { active = false; window.clearTimeout(timer); };
@@ -99,6 +100,14 @@ function Text({ text }: { text: string }) {
       : <span key={index}>{block.split(/(`[^`\n]+`|https?:\/\/[^\s<>"`]+[^\s<>"`.,;:!?)\]])/g).map((part, offset) =>
         part.startsWith("`") && part.endsWith("`") && part.length > 1 ? <code key={offset}>{part.slice(1, -1)}</code>
           : /^https?:\/\//.test(part) ? <a key={offset} href={part} target="_blank" rel="noreferrer">{part}</a> : part)}</span>)}</div>;
+}
+
+function MessagePlans({ api, pane, latest, name }: { api: Api; pane: Extract<Pane, { kind: "message" }>; latest: number; name: (id: string) => string }) {
+  const [revision, select] = useState<string>();
+  const history = usePoll(() => api<PlanHistory>("thread_plans", {
+    channel: pane.root.channel, peer: pane.peer, root: pane.root.message, revision,
+  }), pane.root.message, 0, `${latest}/${revision ?? ""}`);
+  return <ThreadPlan history={history?.data} error={history?.error} revision={revision} select={select} name={name} />;
 }
 
 function PickupOptions({ peers, value }: { peers: Peer[]; value?: string }) {
@@ -590,6 +599,7 @@ export function Chat({ api }: { api: Api }) {
         {pane.kind === "task" || !pane.peer ? <span className="chat-heading-caption">{channelTitle(pane.kind === "task" ? pane.channel : pane.root.channel)}</span> : null}
       </div><Button type="button" variant="outline" onClick={() => setPane(undefined)}>Close</Button></header>
       <div className="chat-pane-body">
+        {pane.kind === "message" && <MessagePlans key={`${pane.root.channel}/${pane.peer ?? ""}/${pane.root.message}`} api={api} pane={pane} latest={latest} name={name} />}
         {pane.kind === "task" ? task ? <>
           <div className="chat-task-meta"><TaskStatus task={task} /><span>Opened by {name(task.owner)}</span>{task.pickup && <span>{task.pickup === "any" ? "Any enabled agent" : `Assigned to ${name(task.pickup)}`}</span>}</div>
           {!!task.labels?.length && <div className="chat-task-options">{task.labels.map(label => <Badge variant="outline" key={label}>{label}</Badge>)}</div>}

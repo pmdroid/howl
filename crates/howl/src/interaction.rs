@@ -14,7 +14,7 @@ use crate::{
 
 pub(crate) const SKILL_ATTACHMENTS: &str = "\n\n---\n\nAttached skill instructions\n\n";
 pub(crate) const SKILL_HEADING: &str = "### $";
-const CHAT_REPLY: &str = ":howl-reply/v1 ";
+pub(crate) const CHAT_REPLY: &str = ":howl-reply/v1 ";
 pub(crate) const PEER_REQUEST: &str = ":howl-peer-request/v1\n";
 
 pub(crate) fn peer_request(text: &str) -> Option<&str> {
@@ -419,6 +419,20 @@ impl<'a> LocalInteraction<'a> {
         self.scoped_event_page(channel, peer, after, limit, peer.is_none())
     }
 
+    pub(crate) fn thread_plans(
+        &self,
+        channel: Id,
+        peer: Option<Id>,
+        root: Id,
+        revision: Option<Id>,
+    ) -> io::Result<crate::thread_plans::History> {
+        self.require_enrolled()?;
+        let (delivery, direct) = self.chat_delivery(channel, peer)?;
+        delivery
+            .thread_plans(channel, direct, root, revision)
+            .map_err(io::Error::other)
+    }
+
     fn scoped_event_page(
         &self,
         channel: Id,
@@ -428,13 +442,7 @@ impl<'a> LocalInteraction<'a> {
         public_only: bool,
     ) -> io::Result<EventPage> {
         self.require_enrolled()?;
-        let (delivery, direct) = if let Some(peer) = peer {
-            let (delivery, local, peer) = self.direct_delivery(channel, peer)?;
-            (delivery, Some((local, peer)))
-        } else {
-            self.authorize(channel, ChannelPermission::Receive)?;
-            (self.history_delivery(channel)?.0, None)
-        };
+        let (delivery, direct) = self.chat_delivery(channel, peer)?;
         let page = delivery
             .event_page(channel, direct, after, limit, public_only)
             .map_err(io::Error::other)?;
@@ -559,6 +567,20 @@ impl<'a> LocalInteraction<'a> {
 
     fn identity(&self) -> io::Result<LocalIdentity> {
         LocalIdentity::load_or_create(self.state)
+    }
+
+    fn chat_delivery(
+        &self,
+        channel: Id,
+        peer: Option<Id>,
+    ) -> io::Result<(DeliveryStore, Option<(Device, Device)>)> {
+        if let Some(peer) = peer {
+            let (delivery, local, peer) = self.direct_delivery(channel, peer)?;
+            Ok((delivery, Some((local, peer))))
+        } else {
+            self.authorize(channel, ChannelPermission::Receive)?;
+            Ok((self.history_delivery(channel)?.0, None))
+        }
     }
 
     fn direct_delivery(
