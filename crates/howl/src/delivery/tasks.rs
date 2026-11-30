@@ -79,6 +79,25 @@ fn decode(body: &str) -> Result<Event> {
 }
 
 impl DeliveryStore {
+    pub(crate) fn task_plan(
+        &self,
+        channel: Id,
+        epoch: u64,
+        message: Id,
+    ) -> Result<Option<(Plan, Id)>> {
+        let row = self.connection.query_row(
+            "SELECT i.body, substr(i.stream, 65, 32) FROM channel_task_plans p JOIN inbox i ON i.id = p.cursor
+             WHERE i.message = ?1 AND substr(i.stream, 1, 32) = ?2 AND i.epoch = ?3 AND i.body IS NOT NULL",
+            params![message, channel, epoch.to_be_bytes()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Id>(1)?)),
+        ).optional()?;
+        row.map(|(body, owner)| match decode(&body)? {
+            Event::Plan { plan } => Ok((plan, owner)),
+            _ => Err(Error::InvalidFrame),
+        })
+        .transpose()
+    }
+
     pub(crate) fn local_task_plan(
         &self,
         channel: Id,

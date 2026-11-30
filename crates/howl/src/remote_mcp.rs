@@ -52,6 +52,7 @@ pub enum IntegrationPermission {
     Send,
     Wake,
     Cancel,
+    Swarm,
 }
 
 impl IntegrationPermission {
@@ -61,6 +62,7 @@ impl IntegrationPermission {
             Self::Send => "howl:send",
             Self::Wake => "howl:wake",
             Self::Cancel => "howl:cancel",
+            Self::Swarm => "howl:swarm",
         }
     }
 }
@@ -222,7 +224,7 @@ where
     let mut metadata = json!({
         "resource": resource.as_str(),
         "bearer_methods_supported": ["header"],
-        "scopes_supported": ["howl:read", "howl:send", "howl:wake", "howl:cancel"]
+        "scopes_supported": ["howl:read", "howl:send", "howl:wake", "howl:cancel", "howl:swarm"]
     });
     if let Some(oauth) = &config.oauth {
         metadata["authorization_servers"] = json!([oauth.provider.issuer]);

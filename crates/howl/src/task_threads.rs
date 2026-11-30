@@ -1,6 +1,7 @@
 mod plan;
 
 pub use plan::Plan;
+pub(crate) use plan::PlanStep;
 
 use std::{io, path::Path, time::Duration};
 

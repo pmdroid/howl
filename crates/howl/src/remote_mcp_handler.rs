@@ -42,6 +42,7 @@ use crate::{
         cursors::{CursorInput, CursorKey, RemoteEventPage},
         resources, tasks,
     },
+    swarm,
 };
 
 #[derive(Clone)]
@@ -108,6 +109,13 @@ struct WakeArgs {
 struct RunArgs {
     channel: String,
     run: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SwarmArgs {
+    channel: String,
+    input: swarm::Start,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -377,6 +385,70 @@ impl GatewayTools {
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.run_operation(&context, args, IntegrationPermission::Read)
+            .await
+    }
+
+    #[tool(
+        description = "List local swarm triage recipes, step names, and accepted source providers",
+        annotations(
+            read_only_hint = true,
+            idempotent_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn list_swarm_recipes(&self) -> Result<CallToolResult, ErrorData> {
+        let state = Arc::clone(&self.state);
+        self.read_local(move |_| swarm::recipes(&state)).await
+    }
+
+    #[tool(
+        description = "Launch a triage recipe as encrypted channel tasks. Pass a datadog:, sentry:, or linear: reference and optionally a source snapshot and step assignments",
+        annotations(
+            read_only_hint = false,
+            idempotent_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn start_swarm(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<SwarmArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let channel = permitted(&context, &args.channel, IntegrationPermission::Swarm)?;
+        let principal = authenticated(&context)?;
+        if !principal.is_current().await {
+            return Err(ErrorData::invalid_params(
+                "integration grant is no longer active",
+                None,
+            ));
+        }
+        swarm::start(&self.state, channel, args.input, Some(principal.id()))
+            .await
+            .map(CallToolResult::structured)
+            .map_err(from_io)
+    }
+
+    #[tool(
+        description = "Read task status and results for a swarm run started by this integration",
+        annotations(
+            read_only_hint = true,
+            idempotent_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn read_swarm(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<RunArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let channel = permitted(&context, &args.channel, IntegrationPermission::Read)?;
+        let run = parse_id(&args.run)?;
+        let owner = authenticated(&context)?.id().to_owned();
+        let state = Arc::clone(&self.state);
+        self.read_local(move |_| swarm::read(&state, channel, run, Some(&owner)))
             .await
     }
 
@@ -697,10 +769,11 @@ fn permitted(
 fn tool_allowed(principal: &remote_mcp::IntegrationPrincipal, name: &str) -> bool {
     let permission = match name {
         "list_channels" | "list_agents" | "read" | "get_run" | "read_events"
-        | "wait_for_events" => IntegrationPermission::Read,
+        | "wait_for_events" | "read_swarm" => IntegrationPermission::Read,
         "post" | "dm" => IntegrationPermission::Send,
         "wake" => IntegrationPermission::Wake,
         "cancel_run" => IntegrationPermission::Cancel,
+        "list_swarm_recipes" | "start_swarm" => IntegrationPermission::Swarm,
         _ => return false,
     };
     principal

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "title": "Product triage",
+  "tasks": [
+    {
+      "key": "feedback",
+      "text": "Extract the user problem and affected use cases from the supplied report. Group related feedback if it is available. Distinguish observations from assumptions and list the questions that need answers."
+    },
+    {
+      "key": "feasibility",
+      "text": "Check current behavior in the configured local checkout against the reported request. Identify existing support, gaps, and plausible implementation costs. Cite the relevant files. Keep the checkout unchanged."
+    },
+    {
+      "key": "recommendation",
+      "needs": ["feedback", "feasibility"],
+      "text": "Draft a product triage recommendation using the prerequisite evidence. Recommend one of merge as duplicate, clarify, route, prioritize, or defer. Include the user problem, impact, rationale, proposed owner when supported, and open questions."
+    }
+  ]
+}
