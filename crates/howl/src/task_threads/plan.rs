@@ -27,6 +27,10 @@ pub(crate) struct PlanStep {
 }
 
 impl Plan {
+    pub(crate) fn is_webhook(&self) -> bool {
+        self.swarm.as_ref().is_some_and(|info| info.webhook)
+    }
+
     pub(crate) fn same_request(&self, other: &Self) -> bool {
         self == other
             || (self.nonce == other.nonce

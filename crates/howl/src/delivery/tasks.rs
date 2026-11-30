@@ -123,6 +123,21 @@ impl DeliveryStore {
         }
     }
 
+    pub(crate) fn local_plan_has_other_route(
+        &self,
+        channel: Id,
+        epoch: u64,
+        nonce: &str,
+    ) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channel_task_plans p JOIN inbox i ON i.id = p.cursor
+             WHERE p.nonce = ?1 AND substr(i.stream, 33, 64) = ?2
+             AND (substr(i.stream, 1, 32) != ?3 OR i.epoch != ?4))",
+            params![nonce, self.local.encode(), channel, epoch.to_be_bytes()],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn next_task_pickup(
         &self,
         channel: Id,

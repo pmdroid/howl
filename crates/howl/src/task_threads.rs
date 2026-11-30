@@ -502,20 +502,47 @@ pub(crate) fn existing_plan(
     if !permission(roster, local, true) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    if let Some((message, saved)) = store
-        .local_task_plan(*roster.id(), roster.epoch(), &plan.nonce)
-        .map_err(io::Error::other)?
-    {
-        return if plan.same_request(&saved) {
-            Ok(Some(message))
-        } else {
-            Err(invalid(
-                "this plan nonce already belongs to a different plan",
-            ))
-        };
+    if let Some((message, _)) = stored_plan(store, roster, &plan)? {
+        return Ok(Some(message));
     }
     plan.validate_channel(store, roster)?;
     Ok(None)
+}
+
+pub(crate) fn stored_plan(
+    store: &DeliveryStore,
+    roster: &Channel,
+    plan: &Plan,
+) -> io::Result<Option<(Id, Plan)>> {
+    let conflict = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "this webhook event already belongs to a different launch",
+        )
+    };
+    let channel = *roster.id();
+    let epoch = roster.epoch();
+    if plan.is_webhook()
+        && store
+            .local_plan_has_other_route(channel, epoch, &plan.nonce)
+            .map_err(io::Error::other)?
+    {
+        return Err(conflict());
+    }
+    let saved = store
+        .local_task_plan(channel, epoch, &plan.nonce)
+        .map_err(io::Error::other)?;
+    if saved
+        .as_ref()
+        .is_some_and(|(_, saved)| !plan.same_request(saved))
+    {
+        return Err(if plan.is_webhook() {
+            conflict()
+        } else {
+            invalid("this plan nonce already belongs to a different plan")
+        });
+    }
+    Ok(saved)
 }
 
 fn receipt_id(receipt: &str) -> io::Result<&str> {
