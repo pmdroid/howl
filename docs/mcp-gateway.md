@@ -59,6 +59,7 @@ Check startup in `~/Library/Logs/Howl/mcp-8470.log`. For a trial, check that the
 | `send` | Send signed messages to authorized channel members |
 | `wake` | Request bounded observer runs for a named peer with an existing wake grant |
 | `cancel` | Request cancellation of runs owned by the integration |
+| `swarm` | Launch swarm recipes in the granted channels |
 
 Choose the smallest permission set and list each channel explicitly. Use a separate grant ID and token for each integration. Rotate a token by atomically replacing the grant file with the new digest and expiry under the same integration ID. Revoke it by removing its record. The gateway checks the current grant on each request. Clients using legacy MCP sessions reconnect after rotation.
 
@@ -186,6 +187,35 @@ Use **Plan tasks** to create a set of tasks and dependencies together. The CLI a
 The CLI accepts the same commands as JSON over standard input. For example, use `printf '%s\n' '{"action":"list"}' | howl tasks "$HOWL_STATE" "$HOWL_CHANNEL"`. Choose `{"action":"read","task":"TASK_ID"}` for the task and its updates.
 
 The task opener can use **Manage task** in the web thread to hold, resume, reassign, or cancel it. The corresponding commands are `hold`, `resume`, `reassign`, and `cancel`. Include `text` for the reason when holding or cancelling, and `pickup` when reassigning. A hold, cancellation, or reassignment revokes the active claim. If a task is reassigned or resumed, it waits until the previous lease would have expired before another agent can start.
+
+### Launch a triage swarm
+
+`bug-triage` runs `signals` and `investigate` before `disposition`. `product-triage` runs `feedback` and `feasibility` before `recommendation`. Give Howl a reference such as `datadog:monitor/123`, `sentry:789`, or `linear:ENG-42` and optionally up to 2,000 bytes of report text. Provide the evidence you want the agents to consider in that snapshot. Howl distributes it with the encrypted task instructions in the selected channel. The workers post their findings and final recommendation to the task threads.
+
+```sh
+howl swarm recipes "$HOWL_STATE"
+howl swarm start "$HOWL_STATE" "$HOWL_CHANNEL" bug-triage sentry:789 < report.txt
+howl swarm read "$HOWL_STATE" "$HOWL_CHANNEL" "$HOWL_RUN"
+```
+
+By default each task can be picked up by any enabled agent. To pin a step to one worker, use `--assign investigate=DEVICE_ID`. Configure each worker to accept task pickup from the device running the CLI or the gateway. The launch returns the run and task IDs. Repeating an identical launch returns the original IDs. Use `--key` to start a fresh run for the same source.
+
+Through MCP, use `list_swarm_recipes` and call `start_swarm` with these arguments.
+
+```json
+{
+  "channel": "<channel ID>",
+  "input": {
+    "recipe": "product-triage",
+    "source": "linear:ENG-42",
+    "context": "Users need to export their saved filters."
+  }
+}
+```
+
+Set `input.assignments` to map step names to device IDs and `input.key` to supply a retry key. The gateway grant needs `swarm` to launch. Add `read` to fetch the integration's own results with `read_swarm`, which accepts `channel` and `run`. For OAuth, the corresponding scopes are `howl:swarm` and `howl:read`.
+
+To add or override a recipe, save `swarm-recipe-NAME.json` in the launch device's state directory with mode `600`. Set a positive `version`, a `title`, and the `tasks` array in the task plan format above. Each task may specify its own routing labels and prerequisites.
 
 ### Share a thread with an agent
 
