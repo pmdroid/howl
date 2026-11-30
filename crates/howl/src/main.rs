@@ -1,7 +1,7 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -16,7 +16,7 @@ use howl::{
     managed_acp::{Harness, HostClaude, HostCodex, HostGrok, HostOpenCode},
     node,
     observer::{ObserverProvider, Snapshot},
-    remote_mcp, serve_gateway, tui, web, webhooks,
+    remote_mcp, serve_gateway, swarm, tui, web, webhooks,
     workflow::{self, RunTurn},
 };
 use howl_envelope::AgentRole;
@@ -215,6 +215,7 @@ async fn main() -> ExitCode {
         [group, command @ ..] if group == "enrollment" => howl::enrollment::cli::run(command),
         [group, command @ ..] if group == "workflow" => workflow_command(command).await,
         [group, state, channel] if group == "tasks" => run_tasks(state, channel).await,
+        [group, args @ ..] if group == "swarm" => run_swarm(args).await,
         [group, command @ ..] if group == "roster" => howl::enrollment::roster_cli::run(command),
         [group, action, state, grants, listen @ ..]
             if group == "mcp" && action == "serve" && listen.len() <= 1 =>
@@ -384,6 +385,58 @@ async fn run_tasks(state: &OsStr, channel: &OsStr) -> io::Result<()> {
     };
     let answer = howl::task_threads::execute(Path::new(state), parse_id(channel)?, command).await?;
     print_json(answer)
+}
+
+async fn run_swarm(args: &[OsString]) -> io::Result<()> {
+    match args {
+        [action, state] if action == "recipes" => print_json(swarm::recipes(Path::new(state))?),
+        [action, state, channel, run] if action == "read" => print_json(swarm::read(
+            Path::new(state),
+            parse_id(channel)?,
+            parse_id(run)?,
+            None,
+        )?),
+        [action, state, channel, recipe, source, options @ ..] if action == "start" => {
+            let mut input = swarm::Start {
+                recipe: required_text(recipe)?.into(),
+                source: required_text(source)?.into(),
+                context: None,
+                key: None,
+                assignments: Default::default(),
+            };
+            for pair in options.chunks(2) {
+                match pair {
+                    [flag, key] if flag == "--key" && input.key.is_none() => {
+                        input.key = Some(required_text(key)?.into());
+                    }
+                    [flag, assignment] if flag == "--assign" => {
+                        let (step, worker) = required_text(assignment)?
+                            .split_once('=')
+                            .ok_or_else(|| invalid_input("use --assign STEP=DEVICE"))?;
+                        if input
+                            .assignments
+                            .insert(step.into(), worker.into())
+                            .is_some()
+                        {
+                            return Err(invalid_input("assign each recipe step at most once"));
+                        }
+                    }
+                    _ => return Err(invalid_input("use --key KEY or --assign STEP=DEVICE")),
+                }
+            }
+            if !io::stdin().is_terminal() {
+                let mut context = String::new();
+                io::stdin()
+                    .take((swarm::MAX_CONTEXT + 1) as u64)
+                    .read_to_string(&mut context)?;
+                input.context = Some(context);
+            }
+            print_json(swarm::start(Path::new(state), parse_id(channel)?, input, None).await?)
+        }
+        _ => Err(invalid_input(
+            "use howl swarm recipes STATE, start STATE CHANNEL RECIPE SOURCE, or read STATE CHANNEL RUN",
+        )),
+    }
 }
 
 async fn workflow_command(args: &[OsString]) -> io::Result<()> {

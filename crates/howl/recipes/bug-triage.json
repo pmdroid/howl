@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "title": "Bug triage",
+  "tasks": [
+    {
+      "key": "signals",
+      "text": "Summarize the supplied report and identify likely duplicates from the available evidence. Record the signal, impact, and what is missing. Distinguish observed facts from reports and hypotheses."
+    },
+    {
+      "key": "investigate",
+      "text": "Investigate this reported regression in the configured local checkout. Read relevant code and existing tests. When the supplied evidence supports it, run an existing targeted check. Report what you checked, what happened, and whether the regression is confirmed. Keep the checkout unchanged."
+    },
+    {
+      "key": "disposition",
+      "needs": ["signals", "investigate"],
+      "text": "Use the prerequisite findings to draft a bug triage disposition. Include the status (confirmed, duplicate, unconfirmed, or needs information), suggested severity and owner if supported, evidence, and a concrete next step. Flag contradictions and missing evidence."
+    }
+  ]
+}

@@ -940,7 +940,7 @@ enum ReplyDispatch<'a> {
     Conversation(i64),
 }
 
-fn integration_actor(gateway: &Id, owner: &str) -> Id {
+pub(crate) fn integration_actor(gateway: &Id, owner: &str) -> Id {
     let mut hash = Sha256::new();
     hash.update(b"howl/integration-actor/v1\0");
     hash.update(gateway);

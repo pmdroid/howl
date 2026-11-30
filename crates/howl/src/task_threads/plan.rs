@@ -9,6 +9,8 @@ use super::*;
 pub struct Plan {
     pub(crate) nonce: String,
     pub(crate) tasks: Vec<PlanStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) swarm: Option<crate::swarm::RunInfo>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -26,6 +28,9 @@ pub(crate) struct PlanStep {
 
 impl Plan {
     pub(super) fn validate(&self) -> io::Result<()> {
+        if let Some(swarm) = &self.swarm {
+            swarm.validate()?;
+        }
         let mut nonce = [0; 16];
         if hex::decode_to_slice(&self.nonce, &mut nonce).is_err()
             || hex::encode(nonce) != self.nonce
