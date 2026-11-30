@@ -28,6 +28,7 @@ mod proof;
 mod sessions;
 mod team;
 mod web_login;
+mod webhook_relay;
 
 pub use enrollment::{EnrollmentPin, TrustedDevice, pin_enrollment};
 pub use github::GitHub;
@@ -130,6 +131,7 @@ impl ControlPlane {
             .merge(network::routes())
             .merge(discovery::routes())
             .merge(mailbox_http::routes())
+            .merge(webhook_relay::routes())
             .route("/v1/login/device", post(begin_login))
             .route("/v1/network/login/device", post(begin_network_login))
             .route("/v1/login/device/{id}/poll", post(poll_login))
@@ -181,6 +183,8 @@ pub async fn migrate(pool: &Pool) -> Result<()> {
     tx.batch_execute(include_str!("../migrations/015_discovery_v2.sql"))
         .await?;
     tx.batch_execute(include_str!("../migrations/016_team_invites.sql"))
+        .await?;
+    tx.batch_execute(include_str!("../migrations/017_webhook_relay.sql"))
         .await?;
     tx.commit().await?;
     Ok(())

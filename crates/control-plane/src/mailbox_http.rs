@@ -157,6 +157,9 @@ impl ControlPlane {
             if mailbox.prune_expired(1024).await.is_err() {
                 eprintln!("Mailbox retention cleanup failed.");
             }
+            if crate::webhook_relay::prune(self).await.is_err() {
+                eprintln!("Webhook relay retention cleanup failed.");
+            }
         }
     }
 
