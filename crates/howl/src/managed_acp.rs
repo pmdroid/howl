@@ -2,6 +2,7 @@ mod chatgpt;
 mod host;
 mod journal;
 mod local;
+pub(crate) mod local_agent;
 mod reply;
 mod repository;
 mod repository_http;
@@ -226,6 +227,15 @@ impl Harness {
 
     pub(crate) fn editable(&self) -> bool {
         self.editable
+    }
+
+    pub(crate) fn local_driver(&self) -> Option<&'static str> {
+        self.host.as_ref().map(|host| match host {
+            HostAgent::Claude(_) => "claude",
+            HostAgent::Codex(_) => "codex",
+            HostAgent::Grok(_) => "grok",
+            HostAgent::OpenCode(_) => "opencode",
+        })
     }
 
     async fn broker(&self) -> Result<Option<Broker>> {

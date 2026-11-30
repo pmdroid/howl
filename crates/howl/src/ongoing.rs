@@ -1,5 +1,6 @@
 mod context;
 mod github;
+mod pickup;
 mod tokens;
 mod tools;
 
@@ -71,6 +72,8 @@ struct Conversation {
     peers: Vec<AgentPeer>,
     #[serde(default)]
     schedules: Vec<Schedule>,
+    #[serde(default, deserialize_with = "decode_ids")]
+    task_pickup_from: Vec<Id>,
     #[serde(skip)]
     member_channel: Option<Id>,
 }
@@ -118,6 +121,16 @@ impl Conversation {
                 ));
             }
             rules.mention.make_ascii_lowercase();
+        }
+        if !self.task_pickup_from.is_empty()
+            && (self.channel_replies.is_none()
+                || self.task_pickup_from.len() > 8
+                || self.task_pickup_from.iter().collect::<HashSet<_>>().len()
+                    != self.task_pickup_from.len())
+        {
+            return Err(invalid(
+                "automatic pickup requires channel replies and up to eight distinct task authors",
+            ));
         }
         node::parse_route(self.route().as_bytes())?;
         let mut peers = HashSet::new();
@@ -205,6 +218,7 @@ struct AgentContext<F> {
     identity: LocalIdentity,
     profile: Id,
     sending_peer: Arc<tokio::sync::Mutex<()>>,
+    task_worker: Option<pickup::Worker>,
     harness: F,
 }
 
@@ -231,7 +245,13 @@ where
     if let Some(policy) = &config.context {
         policy.budget()?;
     }
-    let profile = harness()?.fingerprint();
+    let initial_harness = harness()?;
+    let profile = initial_harness.fingerprint();
+    let task_worker = conversations
+        .iter()
+        .any(|(conversation, _)| !conversation.task_pickup_from.is_empty())
+        .then(|| pickup::Worker::new(initial_harness.local_driver(), config.model.clone()))
+        .transpose()?;
     let model = config.model;
     let harness = move || {
         let agent = harness()?;
@@ -251,6 +271,7 @@ where
         identity,
         profile,
         sending_peer: Default::default(),
+        task_worker,
         harness,
     });
     let (stop, stopping) = watch::channel(false);
@@ -287,12 +308,9 @@ where
             public_channels
                 .entry((conversation.channel, conversation.peer))
                 .or_insert_with(|| conversation.clone());
-            threads.spawn(run(
+            threads.spawn(run_channel(
                 context.clone(),
                 conversation.clone(),
-                origin,
-                None,
-                true,
                 stopping.clone(),
             ));
         }
@@ -335,10 +353,11 @@ where
                         _retired_work_controls: None,
                         peers: parent.peers.iter().filter(|peer| node::can_respond(&roster, &peer.id)).cloned().collect(),
                         schedules: Vec::new(),
+                        task_pickup_from: parent.task_pickup_from.clone(),
                         member_channel: Some(creator),
                     });
                     public_channels.insert((channel, creator), conversation.clone());
-                    threads.spawn(run(context.clone(), conversation, None, None, true, stopping.clone()));
+                    threads.spawn(run_channel(context.clone(), conversation, stopping.clone()));
                 }
             }
         }
@@ -349,6 +368,32 @@ where
     })
     .await;
     outcome
+}
+
+async fn run_channel<F>(
+    context: Arc<AgentContext<F>>,
+    conversation: Arc<Conversation>,
+    stopping: watch::Receiver<bool>,
+) -> io::Result<()>
+where
+    F: Fn() -> io::Result<Harness> + Send + Sync + 'static,
+{
+    let chat = run(
+        context.clone(),
+        conversation.clone(),
+        None,
+        None,
+        true,
+        stopping.clone(),
+    );
+    if let Some(worker) = &context.task_worker
+        && !conversation.task_pickup_from.is_empty()
+    {
+        tokio::try_join!(chat, worker.run(&context, &conversation, stopping))?;
+    } else {
+        chat.await?;
+    }
+    Ok(())
 }
 
 async fn run<F>(
@@ -727,6 +772,13 @@ async fn close(session: &mut Option<ManagedSession>) {
 
 fn decode_id<'de, D: Deserializer<'de>>(input: D) -> Result<Id, D::Error> {
     parse_id(&String::deserialize(input)?).map_err(de::Error::custom)
+}
+
+fn decode_ids<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Id>, D::Error> {
+    Vec::<String>::deserialize(input)?
+        .iter()
+        .map(|value| parse_id(value).map_err(de::Error::custom))
+        .collect()
 }
 
 fn parse_id(value: &str) -> io::Result<Id> {

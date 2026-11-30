@@ -1,51 +1,18 @@
-use std::{env, fs, os::unix::fs::PermissionsExt, sync::Arc};
+use std::{env, fs};
 
 use crossterm::event::KeyCode;
 use ratatui::layout::Alignment;
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Serialize;
-use tokio::{sync::watch, task::JoinSet};
+use tokio::task::JoinSet;
 
 use super::*;
 use crate::{
     identity::StateDirectory,
-    managed_acp::{Approval, LocalControls, ManagedSession, Models},
+    managed_acp::{
+        Approval, Models,
+        local_agent::{DRIVERS, Driver, LocalAgentSession as Session, find},
+    },
 };
-
-#[derive(Clone, Copy)]
-struct Driver {
-    name: &'static str,
-    command: &'static str,
-    configured: &'static str,
-    arguments: &'static [&'static str],
-}
-
-const DRIVERS: [Driver; 4] = [
-    Driver {
-        name: "Claude",
-        command: "claude-agent-acp",
-        configured: "HOWL_HOST_CLAUDE_ADAPTER",
-        arguments: &[],
-    },
-    Driver {
-        name: "Codex",
-        command: "codex-acp",
-        configured: "HOWL_HOST_CODEX_ADAPTER",
-        arguments: &[],
-    },
-    Driver {
-        name: "Grok",
-        command: "grok",
-        configured: "HOWL_HOST_GROK",
-        arguments: &["--no-auto-update", "agent", "stdio"],
-    },
-    Driver {
-        name: "OpenCode",
-        command: "opencode",
-        configured: "HOWL_HOST_OPENCODE",
-        arguments: &["acp"],
-    },
-];
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Preferences {
@@ -69,84 +36,6 @@ impl Agent {
             self.messages.pop_front();
         }
         self.messages.push_back((own, text));
-    }
-}
-
-struct Session {
-    acp: Arc<ManagedSession>,
-    models: watch::Receiver<Option<Models>>,
-    approvals: mpsc::Receiver<Approval>,
-    _process: AgentProcess,
-}
-
-struct AgentProcess(Child);
-
-impl Drop for AgentProcess {
-    fn drop(&mut self) {
-        if let Some(group) = self
-            .0
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw)
-        {
-            let _ = kill_process_group(group, Signal::KILL);
-        }
-    }
-}
-
-impl Session {
-    async fn start(
-        state: PathBuf,
-        driver: Driver,
-        executable: PathBuf,
-        folder: PathBuf,
-        model: Option<String>,
-    ) -> io::Result<Self> {
-        let (selected, models) = watch::channel(None);
-        let (permissions, approvals) = mpsc::channel(1);
-        let mut command = Command::new(executable);
-        if driver.command == "claude-agent-acp"
-            && let Some(path) = env::var_os("HOWL_HOST_CLAUDE")
-        {
-            command.env("CLAUDE_CODE_EXECUTABLE", path);
-        }
-        let mut process = AgentProcess(
-            command
-                .args(driver.arguments)
-                .current_dir(&folder)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .kill_on_drop(true)
-                .spawn()?,
-        );
-        let pipes = (
-            process.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?,
-            process.0.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?,
-        );
-        let result = timeout(
-            Duration::from_secs(40),
-            ManagedSession::local_chat(
-                &state,
-                folder,
-                pipes,
-                LocalControls {
-                    models: selected,
-                    permissions,
-                    preferred_model: model,
-                },
-            ),
-        )
-        .await
-        .map_err(io::Error::other)
-        .and_then(|result| result.map_err(io::Error::other));
-        Ok(Self {
-            acp: Arc::new(result?),
-            models,
-            approvals,
-            _process: process,
-        })
     }
 }
 
@@ -262,26 +151,6 @@ pub(super) async fn run(state: &Path) -> io::Result<()> {
     drop(terminal);
     drop(cleanup);
     Ok(())
-}
-
-fn find(driver: Driver) -> Option<PathBuf> {
-    let explicit = env::var_os(driver.configured).map(PathBuf::from);
-    let search = env::var_os("PATH").unwrap_or_default();
-    let home = env::var_os("HOME").map(PathBuf::from);
-    explicit
-        .into_iter()
-        .chain(env::split_paths(&search).map(|dir| dir.join(driver.command)))
-        .chain(home.into_iter().flat_map(|home| {
-            [
-                home.join(".local/bin").join(driver.command),
-                home.join(format!(".{}/bin/{}", driver.command, driver.command)),
-            ]
-        }))
-        .find(|path| {
-            path.is_absolute()
-                && fs::metadata(path)
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
 }
 
 impl Chat {
