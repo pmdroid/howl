@@ -229,6 +229,16 @@ dd { margin: 0 0 .6rem; }
 .chat-update { border-bottom: 1px solid var(--border); padding: .1rem 0 .75rem; color: var(--muted-foreground); font-size: .82rem; }
 .chat-update time { margin-inline-start: .45rem; }
 .chat-update .chat-text { color: var(--foreground); margin-top: .22rem; }
+.thread-file-picker { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; margin-right: auto; }
+.thread-file-picker .chat-error { padding: .2rem .4rem; font-size: .76rem; }
+.thread-attachment { min-width: 0; margin-top: .35rem; padding: .55rem .65rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--background); }
+.thread-attachment-header, .thread-attachment-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4rem; align-items: center; }
+.thread-attachment-header span { min-width: 0; overflow-wrap: anywhere; color: var(--foreground); font: 650 .84rem var(--font-terminal); }
+.thread-attachment-header small { font: .72rem var(--font-terminal); }
+.thread-attachment-actions { margin-top: .5rem; justify-content: flex-end; }
+.thread-attachment img { display: block; max-width: 100%; max-height: 24rem; object-fit: contain; margin: .55rem auto 0; }
+.thread-attachment iframe { display: block; width: 100%; height: min(23rem, 48vh); margin-top: .55rem; border: 1px solid var(--border); background: white; }
+.thread-attachment .chat-meta { margin-top: .4rem; }
 .chat-task-group { width: min(100%, 54rem); display: grid; gap: .4rem; }
 .chat-shell .chat-task-row { display: flex; align-items: flex-start; justify-content: space-between; gap: .7rem; padding: .7rem; text-align: left; }
 .chat-task-row > span:first-child { overflow-wrap: anywhere; white-space: pre-wrap; }

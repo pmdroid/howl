@@ -5,13 +5,14 @@ import { Badge } from "./components/ui/badge";
 import { Input } from "./components/ui/input";
 import { Textarea } from "./components/ui/textarea";
 import { ThreadPlan, type PlanHistory } from "./thread-plan";
+import { AttachFile, ThreadAttachment, type Attachment, type FileAddress } from "./thread-attachment";
 
 type Api = <T>(action: string, fields?: Record<string, unknown>) => Promise<T>;
 type Peer = { id: string; name: string | null; can_respond?: boolean };
 type Channel = { id: string; name: string; peers: Peer[]; unread: number | null; source?: string | null; responder?: string | null; responder_unavailable?: boolean; can_set_responder?: boolean };
 type InviteSource = { id: string; peers: Peer[] };
 type Overview = { device: string; enrolled: boolean; channels: Channel[]; invite_source?: InviteSource | null };
-type Message = { channel: string; cursor: number; message: string; sender: string; text: string; time: number; role: string | null; in_reply_to?: string; integration?: string; responder?: string };
+type Message = { channel: string; cursor: number; message: string; sender: string; text: string; time: number; role: string | null; in_reply_to?: string; integration?: string; responder?: string; attachment?: Attachment };
 type ReplyActivity = { message: string; device: string };
 type Page = { events: Omit<Message, "channel">[]; cursor: number; reply_activity_until: number | null; channel_reply_activity?: ReplyActivity[]; gap: boolean; more: boolean };
 type TaskState = { status: "ready" | "held" | "cancelled" } | { status: "claimed"; holder: string; expires_at: number } | { status: "completed" | "failed"; holder: string };
@@ -173,7 +174,7 @@ function TaskPlan({ channel, api, close, created }: { channel: Channel; api: Api
   </form>;
 }
 
-function Composer({ destination, taskChannel, api, reply, send, planCreated }: { destination: string; taskChannel?: Channel; api: Api; reply?: boolean; send: (text: string, task?: { needs: string[]; pickup?: string; labels: string[] }) => Promise<void>; planCreated?: (task: string) => void }) {
+function Composer({ destination, taskChannel, api, reply, send, planCreated, attachment }: { destination: string; taskChannel?: Channel; api: Api; reply?: boolean; send: (text: string, task?: { needs: string[]; pickup?: string; labels: string[] }) => Promise<void>; planCreated?: (task: string) => void; attachment?: FileAddress }) {
   const [value, setValue] = useState("");
   const [task, setTask] = useState(false);
   const [needs, setNeeds] = useState<string[]>([]);
@@ -232,6 +233,7 @@ function Composer({ destination, taskChannel, api, reply, send, planCreated }: {
       </Button>)}
     </div>}
     <div className="chat-compose-actions">
+      {attachment && <AttachFile address={attachment} />}
       {taskChannel && <Button type="button" variant="outline" className="chat-compose-mode" aria-pressed={task} disabled={busy} onClick={() => setTask(!task)}>{task ? "Write a message" : "New task"}</Button>}
       {taskChannel && planCreated && !task && <Button type="button" variant="outline" disabled={busy} onClick={() => setPlanning(true)}>Plan tasks</Button>}
       <span className="chat-shortcut"><kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for a new line</span>
@@ -614,11 +616,12 @@ export function Chat({ api }: { api: Api }) {
           </article>)}
         </> : <p className={thread?.error ? "chat-error" : "chat-empty"}>{thread?.error ?? "Opening task…"}</p> :
           replies.length ? replies.map(message => <article className="chat-update" key={message.cursor}>
-            <strong>{author(message)}</strong> <time>{time(message.time)}</time><Text text={message.text} />
+            <strong>{author(message)}</strong> <time>{time(message.time)}</time>
+            {message.attachment ? <ThreadAttachment file={message.attachment} channel={message.channel} peer={pane.peer} cursor={message.cursor} message={message.message} /> : <Text text={message.text} />}
             {activityFor(message)}
           </article>) : <p className="chat-empty">No recent messages in this thread.</p>}
       </div>
-      {pane.kind === "message" && <Composer key={pane.root.message} destination="thread" api={api} reply send={async text => {
+      {pane.kind === "message" && <Composer key={pane.root.message} destination="thread" api={api} reply attachment={{ channel: pane.root.channel, peer: pane.peer, cursor: pane.root.cursor, message: pane.root.message }} send={async text => {
         await api("chat_reply", { channel: pane.root.channel, peer: pane.peer, cursor: pane.root.cursor, parent: pane.root.message, text });
       }} />}
     </aside>}
