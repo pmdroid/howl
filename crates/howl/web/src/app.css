@@ -184,6 +184,10 @@ dd { margin: 0 0 .6rem; }
 .chat-task-options select { min-height: 1.8rem; max-width: min(24rem, 100%); padding: .2rem .4rem; }
 .chat-task-controls summary { cursor: pointer; color: var(--primary); }
 .chat-task-controls .chat-task-options { margin-block: .5rem; }
+.chat-plan { max-height: 65%; overflow-y: auto; }
+.chat-plan fieldset { display: grid; gap: .5rem; padding: .5rem; border: 1px solid var(--border); }
+.chat-plan .chat-task-options input { width: auto; min-width: 0; max-width: 100%; }
+.chat-compose .chat-task-options > input { width: auto; min-width: 0; max-width: 100%; }
 .chat-compose-actions .chat-compose-mode { margin-right: auto; }
 .chat-shortcut { color: var(--muted-foreground); font: .68rem var(--font-terminal); }
 .chat-channel-picker { display: flex; align-items: center; gap: .55rem; padding: .35rem clamp(.75rem, 2vw, 1.15rem); border-top: 1px solid var(--border); background: var(--surface); color: var(--muted-foreground); font: .73rem var(--font-terminal); }

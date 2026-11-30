@@ -556,6 +556,50 @@ async fn enrolled_chat_separates_direct_messages_and_uses_shared_tasks() {
     assert_eq!(channels["channels"][0]["name"], "release-notes");
     assert_eq!(channels["channels"][0]["unread"], Value::Null);
 
+    let plan = json!({"action":"create_task_plan", "channel":channel_id, "plan":{
+        "nonce": "a".repeat(32), "tasks": [
+            {"key":"review", "text":"Review the change", "labels":["role=review"], "needs":["build"]},
+            {"key":"build", "text":"Build the change"}
+        ]
+    }});
+    let created = reopened.api(plan.clone()).await;
+    assert_eq!(reopened.api(plan.clone()).await, created);
+    let mut conflict = plan;
+    conflict["plan"]["tasks"][1]["text"] = json!("An unrelated task");
+    let response = reopened
+        .request(conflict)
+        .header(header::ORIGIN, &reopened.origin)
+        .bearer_auth(&reopened.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    let review = &created["tasks"][0]["task"];
+    let build = &created["tasks"][1]["task"];
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let received = bob_browser
+                .api(json!({"action":"channel_tasks", "channel":channel_id}))
+                .await;
+            let tasks = received["tasks"].as_array().unwrap();
+            if let Some(item) = tasks.iter().find(|task| task["task"] == *review) {
+                assert_eq!(item["waiting_for"], json!([build]));
+                assert_eq!(item["labels"], json!(["role=review"]));
+                assert_eq!(
+                    tasks
+                        .iter()
+                        .filter(|task| task["text"] == "Build the change")
+                        .count(),
+                    1
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
     let new_state = directory.path().join("new-member");
     let candidate =
         hosted::candidate(&new_state, &network.authority, &network.designation).unwrap();

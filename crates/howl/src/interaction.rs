@@ -175,6 +175,31 @@ impl From<ChannelEvent> for Event {
                     message.role = Some("task");
                     message.text = format!("Task {}\n{text}", message.message);
                 }
+                Some(crate::task_threads::Event::Plan { plan }) => {
+                    if let Ok(root) = crate::task_threads::id(&message.message) {
+                        message.role = Some("task");
+                        message.in_reply_to = plan.ids(root).next().map(hex::encode);
+                        message.text = format!(
+                            "Task plan · {}\n{}",
+                            plan.tasks.len(),
+                            plan.tasks
+                                .iter()
+                                .map(|step| format!(
+                                    "{}: {}",
+                                    step.key,
+                                    step.text
+                                        .lines()
+                                        .next()
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .take(90)
+                                        .collect::<String>()
+                                ))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        );
+                    }
+                }
                 Some(crate::task_threads::Event::Applied {
                     task, action, text, ..
                 }) => {
