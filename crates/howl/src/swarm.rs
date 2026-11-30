@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub(crate) mod sources;
+pub mod webhook;
 
 const RECIPES: &[(&str, &str)] = &[
     ("bug-triage", include_str!("../recipes/bug-triage.json")),
@@ -48,6 +49,8 @@ pub(crate) struct RunInfo {
     integration: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lookup: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) webhook: bool,
 }
 
 impl RunInfo {
@@ -97,7 +100,11 @@ fn recipe_name(name: &str) -> io::Result<()> {
 
 fn source(input: &str) -> io::Result<()> {
     let valid = input.split_once(':').is_some_and(|(provider, reference)| {
-        SOURCES.contains(&provider)
+        !provider.is_empty()
+            && provider.len() <= 40
+            && provider
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             && !reference.is_empty()
             && reference.len() <= 256
             && !reference
@@ -105,9 +112,7 @@ fn source(input: &str) -> io::Result<()> {
                 .any(|c| c.is_control() || c.is_whitespace())
     });
     if !valid {
-        return Err(invalid(
-            "use a Datadog, Sentry, or Linear reference such as sentry:1234",
-        ));
+        return Err(invalid("use a source reference such as sentry:1234"));
     }
     Ok(())
 }
@@ -172,6 +177,7 @@ fn compile(mut recipe: Recipe, input: Start, integration: Option<String>) -> io:
         source: input.source,
         integration,
         lookup: None,
+        webhook: false,
     };
     info.validate()?;
     let context = input.context.unwrap_or_default();
@@ -233,8 +239,29 @@ pub async fn start(
 pub(crate) async fn prepare(
     state: &Path,
     channel: Id,
+    input: Start,
+    integration: Option<&str>,
+) -> io::Result<Plan> {
+    prepare_run(state, channel, input, integration, None).await
+}
+
+pub(crate) async fn prepare_webhook(
+    state: &Path,
+    channel: Id,
+    rule: &str,
+    event: &str,
+    input: Start,
+) -> io::Result<Plan> {
+    let actor = format!("webhook/{rule}");
+    prepare_run(state, channel, input, Some(&actor), Some(event)).await
+}
+
+async fn prepare_run(
+    state: &Path,
+    channel: Id,
     mut input: Start,
     integration: Option<&str>,
+    event: Option<&str>,
 ) -> io::Result<Plan> {
     LocalInteraction::new(state).require_enrolled()?;
     let identity = LocalIdentity::load_or_create(state)?;
@@ -252,7 +279,20 @@ pub(crate) async fn prepare(
         input.context = None;
     }
     let mut plan = compile(recipe, input, origin)?;
-    if !lookup {
+    if let Some(event) = event {
+        let info = plan
+            .swarm
+            .as_mut()
+            .expect("recipe plans carry run information");
+        let key = serde_json::to_vec(&(&info.integration, event))?;
+        let nonce = Sha256::new()
+            .chain_update(b"howl/webhook-event/v1\0")
+            .chain_update(key)
+            .finalize();
+        plan.nonce = hex::encode(&nonce[..16]);
+        info.webhook = true;
+    }
+    if !lookup && event.is_none() {
         return Ok(plan);
     }
     let roster = Channel::load(state, &identity, &channel)?;
@@ -262,26 +302,23 @@ pub(crate) async fn prepare(
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&plan)?));
-    if let Some(info) = &mut plan.swarm {
-        info.lookup = Some(fingerprint);
+    if lookup {
+        let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&plan)?));
+        if let Some(info) = &mut plan.swarm {
+            info.lookup = Some(fingerprint);
+        }
     }
     {
         let store = node::open_delivery(state, &directory, &local)?;
-        if let Some((_, saved)) = store
-            .local_task_plan(channel, roster.epoch(), &plan.nonce)
-            .map_err(io::Error::other)?
-        {
-            return if plan.same_request(&saved) {
-                Ok(saved)
-            } else {
-                Err(invalid("this key already belongs to a different launch"))
-            };
+        if let Some((_, saved)) = task_threads::stored_plan(&store, &roster, &plan)? {
+            return Ok(saved);
         }
     }
-    let snapshot = sources::fetch(&directory, channel, &source).await?;
-    for step in &mut plan.tasks {
-        step.text.push_str(&snapshot);
+    if lookup {
+        let snapshot = sources::fetch(&directory, channel, &source).await?;
+        for step in &mut plan.tasks {
+            step.text.push_str(&snapshot);
+        }
     }
     Ok(plan)
 }
@@ -380,7 +417,7 @@ mod tests {
         assert_ne!(original.nonce, build(None, None).nonce);
         assert_ne!(original.nonce, build(Some(&other), None).nonce);
         assert_ne!(original.nonce, build(Some(&actor), Some("retry-2")).nonce);
-        assert!(source("github:123").is_err());
+        assert!(source("other-system:123").is_ok());
         assert!(source("sentry:").is_err());
     }
 

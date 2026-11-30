@@ -351,7 +351,7 @@ fn hex32(input: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
     if values.next().is_some()

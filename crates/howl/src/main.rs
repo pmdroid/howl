@@ -237,6 +237,20 @@ async fn main() -> ExitCode {
         [group, action, state, config] if group == "webhook" && action == "run" => {
             webhooks::run(Path::new(state), Path::new(config)).await
         }
+        [group, action, state, listen @ ..]
+            if group == "webhook" && action == "receive" && listen.len() <= 1 =>
+        {
+            match listen.first().map(|value| required_text(value)).transpose() {
+                Ok(address) => {
+                    swarm::webhook::receive(
+                        Path::new(state),
+                        address.unwrap_or(swarm::webhook::DEFAULT_BIND),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            }
+        }
         [group, action, state] if group == "webhook" && action == "status" => {
             webhooks::status(Path::new(state)).and_then(print_json)
         }

@@ -93,6 +93,12 @@ pub async fn request(state: &Path, bytes: &[u8]) -> io::Result<String> {
         if let Some(error) = reply.strip_prefix("ERROR ") {
             return Err(io::Error::other(error.trim_end().to_owned()));
         }
+        if let Some(error) = reply.strip_prefix("CONFLICT ") {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                error.trim_end().to_owned(),
+            ));
+        }
         if let Some(text) = reply.strip_prefix("OK ") {
             return Ok(text.trim_end().to_owned());
         }
@@ -125,6 +131,7 @@ pub async fn read_request(link: &mut UnixStream) -> io::Result<Vec<u8>> {
 pub async fn reply(link: &mut UnixStream, result: io::Result<String>) -> io::Result<()> {
     let text = match result {
         Ok(value) => format!("OK {value}\n"),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => format!("CONFLICT {error}\n"),
         Err(error) => format!("ERROR {error}\n"),
     };
     timeout(DEADLINE, link.write_all(text.as_bytes())).await??;
