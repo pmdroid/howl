@@ -164,11 +164,6 @@ async fn run_node(
                 }
                 let slots = DELIVERY_WORKERS - deliveries.len();
                 let attempts = delivery.claim_due(None, unix_time()?, slots).map_err(io::Error::other)?;
-                if attempts.len() == slots && attempts.iter().any(|attempt| {
-                    howl_envelope::inspect_unverified(&attempt.frame).is_ok_and(|meta| meta.intent.is_file_chunk())
-                }) {
-                    tick.reset_immediately();
-                }
                 for attempt in attempts {
                     match target_address(state, &identity, &delivery, &transport, relay.as_ref(), &attempt) {
                         Ok(destination) => {
