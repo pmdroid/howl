@@ -85,10 +85,22 @@ impl LocalAgentSession {
         let (selected, models) = watch::channel(None);
         let (permissions, approvals) = mpsc::channel(1);
         let mut command = Command::new(executable);
-        if driver.command == "claude-agent-acp"
-            && let Some(path) = env::var_os("HOWL_HOST_CLAUDE")
+        if let Some(node) = env::var_os("HOWL_HOST_NODE").map(PathBuf::from)
+            && node.is_absolute()
+            && let Some(directory) = node.parent()
         {
-            command.env("CLAUDE_CODE_EXECUTABLE", path);
+            let path = env::var_os("PATH").unwrap_or_default();
+            let path = env::join_paths(
+                std::iter::once(directory.to_owned()).chain(env::split_paths(&path)),
+            )
+            .map_err(io::Error::other)?;
+            command.env("PATH", path);
+        }
+        if driver.key == "claude" {
+            command.env("CLAUDE_AGENT_ACP_PROTOCOL", "v1");
+            if let Some(path) = env::var_os("HOWL_HOST_CLAUDE") {
+                command.env("CLAUDE_CODE_EXECUTABLE", path);
+            }
         }
         let mut process = AgentProcess(
             command
