@@ -109,7 +109,7 @@ fn may_deposit(
     bytes: &[u8],
 ) -> io::Result<bool> {
     let metadata = inspect_unverified(bytes).map_err(io::Error::other)?;
-    if metadata.intent == howl_envelope::Intent::ReplyActivity {
+    if metadata.intent == howl_envelope::Intent::ReplyActivity || metadata.intent.is_file_chunk() {
         return Ok(false);
     }
     let routing = metadata.routing;

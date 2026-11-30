@@ -186,17 +186,19 @@ pub(super) async fn command(State(web): State<Arc<Web>>, Json(input): Json<Comma
     }
     match execute(web, input).await {
         Ok(value) => Json(value).into_response(),
-        Err(error) => {
-            let status = match error.kind() {
-                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => StatusCode::BAD_REQUEST,
-                io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-                io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
-                io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(json!({ "error": error.to_string() }))).into_response()
-        }
+        Err(error) => error_response(error),
     }
+}
+
+pub(super) fn error_response(error: io::Error) -> Response {
+    let status = match error.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => StatusCode::BAD_REQUEST,
+        io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
+        io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": error.to_string() }))).into_response()
 }
 
 async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
@@ -721,7 +723,7 @@ fn device_view(certificate: &PeerCertificate) -> Value {
     })
 }
 
-fn id(text: &str) -> io::Result<Id> {
+pub(super) fn id(text: &str) -> io::Result<Id> {
     let mut id = [0; 32];
     hex::decode_to_slice(text.trim(), &mut id).map_err(|_| invalid("Invalid hexadecimal ID"))?;
     Ok(id)

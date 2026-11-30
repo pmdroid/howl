@@ -222,7 +222,8 @@ impl DeliveryStore {
                     Some(message) => (message.to_owned(), Source::PeerRequest),
                     None => (text, Source::DirectMessage),
                 };
-                Some((source, text, kind))
+                (crate::attachments::Attachment::parse(&text).is_none())
+                    .then_some((source, text, kind))
             } else {
                 None
             }
@@ -321,6 +322,9 @@ impl DeliveryStore {
                     continue;
                 }
                 let text: String = row.get(2)?;
+                if crate::attachments::is_notice(&text) {
+                    continue;
+                }
                 let target = row.get::<_, Option<Id>>(4)?;
                 let instruction = match target {
                     Some(device) if device == self.local.device => Some(

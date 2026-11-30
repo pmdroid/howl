@@ -5,6 +5,7 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Serialize;
 
 use crate::{
+    attachments::{self, Attachment},
     channel::{Channel, member},
     delivery::{ChannelEvent, ChannelMessage, DeliveryStore, Device},
     enrollment::{ChannelPermission, profile::Profile},
@@ -93,6 +94,8 @@ pub struct Message {
     pub context_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub responder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) attachment: Option<Attachment>,
 }
 
 impl From<ChannelMessage> for Message {
@@ -109,12 +112,17 @@ impl From<ChannelMessage> for Message {
             in_reply_to: None,
             context_digest: None,
             responder: item.responder.map(hex::encode),
+            attachment: None,
         };
         message.text = match item.body {
             Body::Chat(text) => {
                 if let Some((parent, message_text)) = chat_reply(&text) {
                     message.in_reply_to = Some(parent.to_owned());
-                    message_text.to_owned()
+                    message.attachment = Attachment::parse(message_text);
+                    message.attachment.as_ref().map_or_else(
+                        || message_text.to_owned(),
+                        |file| format!("Attached {}", file.name),
+                    )
                 } else {
                     peer_request(&text).map(str::to_owned).unwrap_or(text)
                 }
@@ -517,23 +525,73 @@ impl<'a> LocalInteraction<'a> {
         parent: Id,
         text: &str,
     ) -> io::Result<Receipt> {
+        self.chat_message(channel, peer, cursor, parent)?;
         let parent = hex::encode(parent);
-        let page = self.chat_event_page(channel, peer, cursor.saturating_sub(1), 1)?;
-        if !page
-            .events
-            .first()
-            .is_some_and(|event| event.cursor == cursor && event.message.message == parent)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "The thread is unavailable in this conversation.",
-            ));
-        }
         let message = format!("{CHAT_REPLY}{parent}\n{text}");
         match peer {
             Some(peer) => self.send(channel, peer, "-", &message).await,
             None => self.post(channel, &message).await,
         }
+    }
+
+    pub(crate) async fn attach(
+        &self,
+        channel: Id,
+        peer: Option<Id>,
+        cursor: u64,
+        parent: Id,
+        name: String,
+        bytes: &[u8],
+    ) -> io::Result<Receipt> {
+        self.chat_message(channel, peer, cursor, parent)?;
+        let file = Attachment::new(name, bytes)?;
+        for (index, part) in bytes.chunks(attachments::CHUNK_SIZE).enumerate() {
+            let text = attachments::encode_chunk(&file.file, index, part);
+            match peer {
+                Some(peer) => self.send(channel, peer, "-", &text).await?,
+                None => self.post(channel, &text).await?,
+            };
+        }
+        self.reply(channel, peer, cursor, parent, &file.message()?)
+            .await
+    }
+
+    pub(crate) fn attachment(
+        &self,
+        channel: Id,
+        peer: Option<Id>,
+        cursor: u64,
+        message: Id,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let event = self.chat_message(channel, peer, cursor, message)?;
+        let file = event.attachment.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "This message has no attachment.")
+        })?;
+        let (store, _) = self.chat_delivery(channel, peer)?;
+        store
+            .read_attachment(cursor, &file)
+            .map_err(io::Error::other)
+    }
+
+    fn chat_message(
+        &self,
+        channel: Id,
+        peer: Option<Id>,
+        cursor: u64,
+        message: Id,
+    ) -> io::Result<Message> {
+        let page = self.chat_event_page(channel, peer, cursor.saturating_sub(1), 1)?;
+        page.events
+            .into_iter()
+            .next()
+            .filter(|event| event.cursor == cursor && event.message.message == hex::encode(message))
+            .map(|event| event.message)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "The thread is unavailable in this conversation.",
+                )
+            })
     }
 
     pub async fn wake(&self, wake: Wake<'_>) -> io::Result<Receipt> {
