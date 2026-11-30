@@ -55,16 +55,25 @@ impl DeliveryStore {
         use crate::attachments::{CHUNK_SIZE, KIND, chunk, decode_chunk};
 
         let cursor = i64::try_from(cursor).map_err(|_| Error::InvalidFrame)?;
-        let mut statement = self.connection.prepare(
-            "SELECT i.body FROM inbox m JOIN channel_event_addresses a ON a.cursor = m.id
+        let count = file.size.div_ceil(CHUNK_SIZE);
+        let scope = "FROM inbox m JOIN channel_event_addresses a ON a.cursor = m.id
              JOIN inbox i ON substr(i.stream, 1, 96) = substr(m.stream, 1, 96) AND i.epoch = m.epoch
              JOIN channel_event_addresses e ON e.cursor = i.id AND e.outbound = a.outbound AND e.recipient IS a.recipient
-             WHERE m.id = ?1 AND i.target = ?2 AND i.kind = ?3 AND i.body IS NOT NULL ORDER BY i.id",
-        )?;
-        let count = file.size.div_ceil(CHUNK_SIZE);
+             WHERE m.id = ?1 AND i.target = ?2 AND i.kind = ?3 AND i.body IS NOT NULL";
+        let file_id = file.id();
+        let args = params![cursor, file_id, KIND];
+        let received: i64 =
+            self.connection
+                .query_row(&format!("SELECT COUNT(*) {scope}"), args, |row| row.get(0))?;
+        if received < count as i64 {
+            return Ok(None);
+        }
+        let mut statement = self
+            .connection
+            .prepare(&format!("SELECT i.body {scope} ORDER BY i.id"))?;
         let mut present = vec![false; count];
         let mut bytes = vec![0; file.size];
-        let mut rows = statement.query(params![cursor, file.id(), KIND])?;
+        let mut rows = statement.query(args)?;
         while let Some(row) = rows.next()? {
             let body = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
             let Some((_, index, encoded)) = chunk(body) else {
