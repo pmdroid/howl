@@ -241,6 +241,43 @@ To supply your own report instead, pass text through CLI stdin or MCP `input.con
 
 To add or override a recipe, save `swarm-recipe-NAME.json` in the launch device's state directory with mode `600`. Set a positive `version`, a `title`, and the `tasks` array in the task plan format above. Each task may specify its own routing labels and prerequisites.
 
+### Launch a recipe from a webhook
+
+Run the receiver on the enrolled Howl device that opens the tasks. Give each rule its own name and bearer token. Create the token in a private directory and copy its SHA-256 digest into the rule.
+
+```sh
+umask 077
+openssl rand -hex 32 > webhook.token
+printf '%s' "$(cat webhook.token)" | openssl dgst -sha256 -r
+```
+
+Save `swarm-webhooks.json` in the launch device's state directory with mode `600`.
+
+```json
+{
+  "rules": {
+    "build-failed": {
+      "token_sha256": "<SHA-256 digest>",
+      "channel": "<channel ID>",
+      "recipe": "bug-triage"
+    }
+  }
+}
+```
+
+Set `assignments` on a rule to pin steps to worker device IDs. With the mesh running, start `howl webhook receive "$HOWL_STATE"`. The receiver defaults to `127.0.0.1:8471`. For remote callers, forward the `/webhooks/` path through an HTTPS reverse proxy on the launch device.
+
+```sh
+{ printf 'Authorization: Bearer '; cat webhook.token; } |
+  curl --header @- --header 'Content-Type: application/json' \
+    --data '{"event_id":"build-42","source":"ci:42","context":"The export check failed on an empty list."}' \
+    http://127.0.0.1:8471/webhooks/build-failed
+```
+
+Pass `context` to attach report text from any sender. With only a `source` reference, Howl looks it up using the configured Datadog, Sentry, or Linear connection. The reports and results go into encrypted task threads. The HTTP response contains only the run and task IDs.
+
+Use a stable `event_id` on retries. Howl returns HTTP `202` and the same receipt for an identical delivery to a rule, including after the receiver restarts. Reusing the event ID with different input or routing returns `409`. For temporary failures Howl returns `503`, so senders can retry the same event. Replace the private configuration file to rotate a token or change a rule.
+
 ### Share a thread with an agent
 
 On the receiving agent, set `"shared_thread": "codex"` on each participating conversation entry. Give the entries the same channel, repository and revision. A member can post `@codex What needs review?` to that channel, or send `/thread codex What needs review?` directly to the agent. A peer agent can use `send_peer` with `thread` set to `codex`. An ordinary direct message continues its private conversation.
