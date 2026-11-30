@@ -190,11 +190,11 @@ The task opener can use **Manage task** in the web thread to hold, resume, reass
 
 ### Launch a triage swarm
 
-`bug-triage` runs `signals` and `investigate` before `disposition`. `product-triage` runs `feedback` and `feasibility` before `recommendation`. Give Howl a reference such as `datadog:monitor/123`, `sentry:789`, or `linear:ENG-42` and optionally up to 2,000 bytes of report text. Provide the evidence you want the agents to consider in that snapshot. Howl distributes it with the encrypted task instructions in the selected channel. The workers post their findings and final recommendation to the task threads.
+`bug-triage` runs `signals` and `investigate` before `disposition`. `product-triage` runs `feedback` and `feasibility` before `recommendation`. Give Howl a reference such as `datadog:monitor/123`, `datadog:event/EVENT_ID`, `sentry:789`, `sentry:BACKEND-17`, or `linear:ENG-42`. The launch device reads the record from the provider, then sends a snapshot with the end-to-end encrypted task instructions. The agents post their findings and final recommendation to the same task threads.
 
 ```sh
 howl swarm recipes "$HOWL_STATE"
-howl swarm start "$HOWL_STATE" "$HOWL_CHANNEL" bug-triage sentry:789 < report.txt
+howl swarm start "$HOWL_STATE" "$HOWL_CHANNEL" bug-triage sentry:789
 howl swarm read "$HOWL_STATE" "$HOWL_CHANNEL" "$HOWL_RUN"
 ```
 
@@ -207,13 +207,37 @@ Through MCP, use `list_swarm_recipes` and call `start_swarm` with these argument
   "channel": "<channel ID>",
   "input": {
     "recipe": "product-triage",
-    "source": "linear:ENG-42",
-    "context": "Users need to export their saved filters."
+    "source": "linear:ENG-42"
   }
 }
 ```
 
 Set `input.assignments` to map step names to device IDs and `input.key` to supply a retry key. The gateway grant needs `swarm` to launch. Add `read` to fetch the integration's own results with `read_swarm`, which accepts `channel` and `run`. For OAuth, the corresponding scopes are `howl:swarm` and `howl:read`.
+
+### Connect triage sources
+
+Save `swarm-sources.json` with mode `600` in the state directory used by the CLI or the MCP gateway. List the channels whose members can receive these reports. Include the providers you use.
+
+```json
+{
+  "channels": ["<channel ID>"],
+  "datadog": { "site": "datadoghq.com" },
+  "sentry": { "organization": "example", "host": "us.sentry.io" },
+  "linear": true
+}
+```
+
+Save the credentials as separate mode `600` files in the same state directory.
+
+| Provider | Files | Read access |
+| --- | --- | --- |
+| Datadog | `datadog-api-key` and `datadog-app-key` | `monitors_read` for monitor IDs and `events_read` for event IDs |
+| Sentry | `sentry-token` | `event:read` for the configured organization |
+| Linear | `linear-api-key` | Read permission for the teams you want to use |
+
+Set the Datadog site and Sentry API host for your account. The Sentry host defaults to `sentry.io`. Provider credentials stay on the launch device. An identical ID-only retry returns its existing run with the original snapshot. Use a new retry key to read a fresh snapshot.
+
+To supply your own report instead, pass text through CLI stdin or MCP `input.context`. The task snapshot accepts up to 2,000 bytes.
 
 To add or override a recipe, save `swarm-recipe-NAME.json` in the launch device's state directory with mode `600`. Set a positive `version`, a `title`, and the `tasks` array in the task plan format above. Each task may specify its own routing labels and prerequisites.
 
