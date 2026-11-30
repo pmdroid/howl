@@ -15,6 +15,8 @@ use crate::{
     task_threads::{self, Command, Plan, PlanStep},
 };
 
+pub(crate) mod sources;
+
 const RECIPES: &[(&str, &str)] = &[
     ("bug-triage", include_str!("../recipes/bug-triage.json")),
     (
@@ -44,6 +46,8 @@ pub(crate) struct RunInfo {
     source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     integration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lookup: Option<String>,
 }
 
 impl RunInfo {
@@ -53,10 +57,17 @@ impl RunInfo {
         if let Some(integration) = &self.integration {
             task_threads::id(integration)?;
         }
+        if let Some(lookup) = &self.lookup {
+            task_threads::id(lookup)?;
+        }
         if self.version == 0 {
             return Err(invalid("a recipe version must be positive"));
         }
         Ok(())
+    }
+
+    pub(crate) fn same_lookup(&self, other: &Self) -> bool {
+        self.lookup.is_some() && self == other
     }
 }
 
@@ -160,6 +171,7 @@ fn compile(mut recipe: Recipe, input: Start, integration: Option<String>) -> io:
         version: recipe.version,
         source: input.source,
         integration,
+        lookup: None,
     };
     info.validate()?;
     let context = input.context.unwrap_or_default();
@@ -214,13 +226,67 @@ pub async fn start(
     input: Start,
     integration: Option<&str>,
 ) -> io::Result<Value> {
+    let plan = prepare(state, channel, input, integration).await?;
+    launch(state, channel, plan).await
+}
+
+pub(crate) async fn prepare(
+    state: &Path,
+    channel: Id,
+    mut input: Start,
+    integration: Option<&str>,
+) -> io::Result<Plan> {
     LocalInteraction::new(state).require_enrolled()?;
-    let local = LocalIdentity::load_or_create(state)?.certificate();
+    let identity = LocalIdentity::load_or_create(state)?;
+    let local = identity.certificate();
     let directory = StateDirectory::open(state)?;
     let recipe = load(&directory, &input.recipe)?;
     let origin =
         integration.map(|owner| hex::encode(node::integration_actor(local.device_id(), owner)));
-    let plan = compile(recipe, input, origin)?;
+    let source = input.source.clone();
+    let lookup = input
+        .context
+        .as_deref()
+        .is_none_or(|text| text.trim().is_empty());
+    if lookup {
+        input.context = None;
+    }
+    let mut plan = compile(recipe, input, origin)?;
+    if !lookup {
+        return Ok(plan);
+    }
+    let roster = Channel::load(state, &identity, &channel)?;
+    if ![ChannelPermission::Send, ChannelPermission::Receive]
+        .into_iter()
+        .all(|permission| roster.allows(local.device_id(), permission))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&plan)?));
+    if let Some(info) = &mut plan.swarm {
+        info.lookup = Some(fingerprint);
+    }
+    {
+        let store = node::open_delivery(state, &directory, &local)?;
+        if let Some((_, saved)) = store
+            .local_task_plan(channel, roster.epoch(), &plan.nonce)
+            .map_err(io::Error::other)?
+        {
+            return if plan.same_request(&saved) {
+                Ok(saved)
+            } else {
+                Err(invalid("this key already belongs to a different launch"))
+            };
+        }
+    }
+    let snapshot = sources::fetch(&directory, channel, &source).await?;
+    for step in &mut plan.tasks {
+        step.text.push_str(&snapshot);
+    }
+    Ok(plan)
+}
+
+pub(crate) async fn launch(state: &Path, channel: Id, plan: Plan) -> io::Result<Value> {
     let answer = task_threads::execute(state, channel, Command::CreatePlan { plan }).await?;
     Ok(json!({"run": answer["plan"], "tasks": answer["tasks"]}))
 }
@@ -316,5 +382,19 @@ mod tests {
         assert_ne!(original.nonce, build(Some(&actor), Some("retry-2")).nonce);
         assert!(source("github:123").is_err());
         assert!(source("sentry:").is_err());
+    }
+
+    #[test]
+    fn simultaneous_lookups_can_reuse_a_run_only_for_the_same_request() {
+        let mut pending = plan("bug-triage", "sentry:123", None, None);
+        let mut saved = pending.clone();
+        saved.tasks[0].text = "An earlier report".into();
+        assert!(!pending.same_request(&saved));
+        let lookup = Some("ab".repeat(32));
+        pending.swarm.as_mut().unwrap().lookup = lookup.clone();
+        saved.swarm.as_mut().unwrap().lookup = lookup;
+        assert!(pending.same_request(&saved));
+        saved.swarm.as_mut().unwrap().lookup = Some("cd".repeat(32));
+        assert!(!pending.same_request(&saved));
     }
 }

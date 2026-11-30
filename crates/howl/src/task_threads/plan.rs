@@ -27,6 +27,16 @@ pub(crate) struct PlanStep {
 }
 
 impl Plan {
+    pub(crate) fn same_request(&self, other: &Self) -> bool {
+        self == other
+            || (self.nonce == other.nonce
+                && self
+                    .swarm
+                    .as_ref()
+                    .zip(other.swarm.as_ref())
+                    .is_some_and(|(first, second)| first.same_lookup(second)))
+    }
+
     pub(super) fn validate(&self) -> io::Result<()> {
         if let Some(swarm) = &self.swarm {
             swarm.validate()?;

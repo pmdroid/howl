@@ -403,12 +403,12 @@ impl GatewayTools {
     }
 
     #[tool(
-        description = "Launch a triage recipe as encrypted channel tasks. Pass a datadog:, sentry:, or linear: reference and optionally a source snapshot and step assignments",
+        description = "Look up a datadog:, sentry:, or linear: record and launch encrypted triage tasks. Pass context to supply your own snapshot instead",
         annotations(
             read_only_hint = false,
             idempotent_hint = true,
             destructive_hint = false,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     async fn start_swarm(
@@ -424,7 +424,31 @@ impl GatewayTools {
                 None,
             ));
         }
-        swarm::start(&self.state, channel, args.input, Some(principal.id()))
+        let plan = swarm::prepare(&self.state, channel, args.input, Some(principal.id()))
+            .await
+            .map_err(|error| {
+                if let Some(source) = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<swarm::sources::SourceError>())
+                {
+                    return match error.kind() {
+                        io::ErrorKind::InvalidInput
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::NotFound => {
+                            ErrorData::invalid_params(source.to_string(), None)
+                        }
+                        _ => ErrorData::internal_error(source.to_string(), None),
+                    };
+                }
+                from_io(error)
+            })?;
+        if !principal.is_current().await {
+            return Err(ErrorData::invalid_params(
+                "integration grant is no longer active",
+                None,
+            ));
+        }
+        swarm::launch(&self.state, channel, plan)
             .await
             .map(CallToolResult::structured)
             .map_err(from_io)

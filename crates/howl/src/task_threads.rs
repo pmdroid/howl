@@ -506,7 +506,7 @@ pub(crate) fn existing_plan(
         .local_task_plan(*roster.id(), roster.epoch(), &plan.nonce)
         .map_err(io::Error::other)?
     {
-        return if plan == saved {
+        return if plan.same_request(&saved) {
             Ok(Some(message))
         } else {
             Err(invalid(
