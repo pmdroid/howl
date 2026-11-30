@@ -22,6 +22,8 @@ pub fn validate_routing(routing: Routing, intent: Intent) -> Result<(), Error> {
         | Intent::CancelWake
         | Intent::ChannelChat
         | Intent::ChannelReply
+        | Intent::FileChunk
+        | Intent::ChannelFileChunk
             if routing.expires_at == 0 =>
         {
             Ok(())
@@ -129,10 +131,20 @@ pub fn unpad(intent: Intent, plaintext: &[u8]) -> Result<(Body<String>, Option<I
         .then(|| take(&mut logical))
         .transpose()?;
     let body = match intent {
-        Intent::Chat | Intent::IntegrationChat | Intent::ChannelChat if !logical.is_empty() => {
+        Intent::Chat
+        | Intent::IntegrationChat
+        | Intent::ChannelChat
+        | Intent::FileChunk
+        | Intent::ChannelFileChunk
+            if !logical.is_empty() =>
+        {
             Body::Chat(text(logical)?)
         }
-        Intent::Chat | Intent::IntegrationChat | Intent::ChannelChat => {
+        Intent::Chat
+        | Intent::IntegrationChat
+        | Intent::ChannelChat
+        | Intent::FileChunk
+        | Intent::ChannelFileChunk => {
             return Err(Error::Encoding);
         }
         Intent::Wake | Intent::IntegrationWake => {
@@ -235,6 +247,8 @@ pub fn parse(frame: &[u8]) -> Result<Decoded<'_>, Error> {
         [WIRE_VERSION, 7] => Intent::ReplyActivity,
         [WIRE_VERSION, 8] => Intent::ChannelChat,
         [WIRE_VERSION, 9] => Intent::ChannelReply,
+        [WIRE_VERSION, 10] => Intent::FileChunk,
+        [WIRE_VERSION, 11] => Intent::ChannelFileChunk,
         _ => return Err(Error::Encoding),
     };
     let channel = take(&mut bytes)?;
@@ -256,7 +270,10 @@ pub fn parse(frame: &[u8]) -> Result<Decoded<'_>, Error> {
     let (commitment, tail) = bytes.split_first_chunk().ok_or(Error::Encoding)?;
     bytes = tail;
     let count = usize::from(u16::from_be_bytes(take(&mut bytes)?));
-    if count == 0 || count > MAX_RECIPIENTS || (intent == Intent::ReplyActivity && count != 1) {
+    if count == 0
+        || count > MAX_RECIPIENTS
+        || (matches!(intent, Intent::ReplyActivity | Intent::FileChunk) && count != 1)
+    {
         return Err(Error::Encoding);
     }
     let (recipients, tail) = bytes

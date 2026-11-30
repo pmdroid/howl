@@ -52,9 +52,15 @@ pub enum Intent {
     ReplyActivity = 7,
     ChannelChat = 8,
     ChannelReply = 9,
+    FileChunk = 10,
+    ChannelFileChunk = 11,
 }
 
 impl Intent {
+    pub const fn is_file_chunk(self) -> bool {
+        matches!(self, Self::FileChunk | Self::ChannelFileChunk)
+    }
+
     pub const fn is_wake(self) -> bool {
         matches!(self, Self::Wake | Self::IntegrationWake)
     }
@@ -244,7 +250,8 @@ pub fn seal(
     signer: &SigningKey,
     recipients: &[Recipient],
 ) -> Result<Vec<u8>, Error> {
-    seal_envelope(routing, body, signer, recipients, None, false)
+    let intent = body.intent();
+    seal_envelope(routing, body, signer, recipients, None, intent)
 }
 
 pub fn seal_channel(
@@ -253,7 +260,12 @@ pub fn seal_channel(
     signer: &SigningKey,
     recipients: &[Recipient],
 ) -> Result<Vec<u8>, Error> {
-    seal_envelope(routing, body, signer, recipients, None, true)
+    let intent = match body.intent() {
+        Intent::Chat => Intent::ChannelChat,
+        Intent::AgentReply => Intent::ChannelReply,
+        _ => return Err(Error::Unauthorized),
+    };
+    seal_envelope(routing, body, signer, recipients, None, intent)
 }
 
 pub fn seal_integration(
@@ -263,7 +275,27 @@ pub fn seal_integration(
     recipients: &[Recipient],
     integration: Id,
 ) -> Result<Vec<u8>, Error> {
-    seal_envelope(routing, body, signer, recipients, Some(integration), false)
+    let intent = match body.intent() {
+        Intent::Chat => Intent::IntegrationChat,
+        Intent::Wake => Intent::IntegrationWake,
+        _ => return Err(Error::Unauthorized),
+    };
+    seal_envelope(routing, body, signer, recipients, Some(integration), intent)
+}
+
+pub fn seal_file_chunk(
+    routing: Routing,
+    chunk: &str,
+    signer: &SigningKey,
+    recipients: &[Recipient],
+    public: bool,
+) -> Result<Vec<u8>, Error> {
+    let intent = if public {
+        Intent::ChannelFileChunk
+    } else {
+        Intent::FileChunk
+    };
+    seal_envelope(routing, Body::Chat(chunk), signer, recipients, None, intent)
 }
 
 fn seal_envelope(
@@ -272,20 +304,12 @@ fn seal_envelope(
     signer: &SigningKey,
     recipients: &[Recipient],
     integration: Option<Id>,
-    channel_post: bool,
+    intent: Intent,
 ) -> Result<Vec<u8>, Error> {
-    let intent = match (body.intent(), integration.is_some(), channel_post) {
-        (Intent::Chat, true, false) => Intent::IntegrationChat,
-        (Intent::Wake, true, false) => Intent::IntegrationWake,
-        (Intent::Chat, false, true) => Intent::ChannelChat,
-        (Intent::AgentReply, false, true) => Intent::ChannelReply,
-        (intent, false, false) => intent,
-        _ => return Err(Error::Unauthorized),
-    };
     wire::validate_routing(routing, intent)?;
     if recipients.is_empty()
         || recipients.len() > MAX_RECIPIENTS
-        || (intent == Intent::ReplyActivity && recipients.len() != 1)
+        || (matches!(intent, Intent::ReplyActivity | Intent::FileChunk) && recipients.len() != 1)
     {
         return Err(Error::Encoding);
     }
@@ -369,7 +393,7 @@ pub fn inspect_single_recipient_unverified(frame: &[u8]) -> Result<Option<Device
     let decoded = wire::parse(frame)?;
     if matches!(
         decoded.metadata.intent,
-        Intent::ChannelChat | Intent::ChannelReply
+        Intent::ChannelChat | Intent::ChannelReply | Intent::ChannelFileChunk
     ) {
         return Ok(None);
     }

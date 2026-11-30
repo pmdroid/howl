@@ -11,7 +11,7 @@ The encoded header has these fields in order.
 | Field | Encoding and validation |
 | --- | --- |
 | Version | u8, value 1 |
-| Intent | u8, 1 for chat, 2 for wake, or 3 for an agent reply |
+| Intent | u8, 1 for chat, 2 for wake, 3 for an agent reply, 4 for integration chat, 5 for integration wake, 6 for wake cancellation, 7 for reply activity, 8 for channel chat, 9 for channel reply, 10 for a direct file chunk, or 11 for a channel file chunk |
 | Channel | Channel ID |
 | Sender | Account ID, device ID, signing key ID |
 | Membership epoch | u64, at least 1 |
@@ -27,6 +27,8 @@ Sort recipient triples by unsigned lexicographic byte order. Reject duplicate ac
 After the header, encode one wrap per recipient in header order. Each wrap consists of the 32-byte HPKE encapsulation followed by 48 bytes of wrapped key and tag. Then encode a u32 ciphertext length, the ciphertext and its 16-byte tag, and a 64-byte detached signature. The ciphertext length includes the tag and must be between 272 and 65,552 bytes, with the length minus 16 divisible by 256. Reject unknown values, malformed lengths, excess bytes, and frames larger than 77,112 bytes. Before payload encryption, encode the logical payload length as u32 followed by the logical payload. Append the minimum number of zero bytes needed to reach a multiple of 256 bytes. On decrypt, reject a logical length outside the decrypted body, a block count larger than that minimum, or any nonzero padding byte. The logical payload is a nonempty UTF-8 string for chat. For wake it is a 32-byte target session ID followed by zero or more UTF-8 bytes. An agent reply contains the 32-byte agent ID, a u8 role (1 architect, 2 reviewer), the 32-byte triggering wake message ID, the 32-byte context digest, and a nonempty UTF-8 string. The agent ID is SHA-256 over the bytes `howl/agent-role/v1\0`, the authenticated sender device ID, and the role byte. Text is carried as encoded, without normalization.
 
 ## Cryptography
+
+File-chunk envelopes carry a nonempty UTF-8 payload and use chat permissions. A direct file chunk names exactly one recipient. A channel file chunk retains channel audience semantics when only one peer receives it. Both use an expiry of zero.
 
 Generate an independent 32-byte content secret for every new envelope, using system randomness. Set the salt to the message ID and extract once with HKDF-SHA-512. Derive a 32-byte data key with info `04 78` followed by ASCII `DERIVEKEY`. Derive the 32-byte commitment from the same extraction with ASCII info `COMMITKEY`. These are the key and commitment derivations from the AWS Encryption SDK suite 0x0478. [AWS Encryption SDK derivation rules](https://github.com/awslabs/aws-encryption-sdk-specification/blob/master/framework/transitive-requirements.md)
 
