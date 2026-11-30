@@ -10,11 +10,11 @@ use std::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Path as RoutePath, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -24,9 +24,11 @@ use crate::{identity::StateDirectory, interaction::LocalInteraction, remote_mcp,
 
 use super::{Start, launch, prepare_webhook, sources::SourceError};
 
+pub mod relay;
+
 pub const DEFAULT_BIND: &str = "127.0.0.1:8471";
 const CONFIG: &str = "swarm-webhooks.json";
-const MAX_BODY: usize = 16_384;
+pub const MAX_BODY: usize = 16_384;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +46,7 @@ struct Rule {
     assignments: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Delivery {
     event_id: String,
@@ -80,10 +82,13 @@ fn configuration(state: &Path) -> io::Result<Config> {
     Ok(config)
 }
 
-fn authenticate(state: &Path, name: &str, headers: &HeaderMap) -> io::Result<Option<Rule>> {
-    let Some(token) = remote_mcp::bearer_token(headers) else {
+fn authenticate(state: &Path, name: &str, token: Option<&str>) -> io::Result<Option<Rule>> {
+    let Some(token) = token else {
         return Ok(None);
     };
+    if !(32..=8192).contains(&token.len()) || token.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Ok(None);
+    }
     let digest = Sha256::digest(token.as_bytes());
     let rule = configuration(state)?.rules.remove(name);
     Ok(rule.filter(|rule| {
@@ -122,7 +127,8 @@ async fn accept(
     request: Request,
 ) -> Response {
     let headers = request.headers().clone();
-    let rule = match authenticate(&receiver.state, &name, &headers) {
+    let token = remote_mcp::bearer_token(&headers);
+    let rule = match authenticate(&receiver.state, &name, token) {
         Ok(Some(rule)) => rule,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid webhook authorization"),
         Err(_) => {
@@ -145,6 +151,16 @@ async fn accept(
         Ok(Err(rejection)) => return error(rejection.status(), "invalid webhook JSON"),
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "webhook body timed out"),
     };
+    submit(&receiver.state, &name, token, rule, delivery).await
+}
+
+async fn submit(
+    state: &Path,
+    name: &str,
+    token: Option<&str>,
+    rule: Rule,
+    delivery: Delivery,
+) -> Response {
     if delivery.event_id.is_empty()
         || delivery.event_id.len() > 128
         || delivery
@@ -170,12 +186,11 @@ async fn accept(
         key: None,
         assignments: rule.assignments.clone(),
     };
-    let plan =
-        match prepare_webhook(&receiver.state, channel, &name, &delivery.event_id, input).await {
-            Ok(plan) => plan,
-            Err(failure) => return launch_error(failure),
-        };
-    match authenticate(&receiver.state, &name, &headers) {
+    let plan = match prepare_webhook(state, channel, name, &delivery.event_id, input).await {
+        Ok(plan) => plan,
+        Err(failure) => return launch_error(failure),
+    };
+    match authenticate(state, name, token) {
         Ok(Some(current)) if current == rule => {}
         Ok(_) => {
             return error(
@@ -190,7 +205,7 @@ async fn accept(
             );
         }
     }
-    match launch(&receiver.state, channel, plan).await {
+    match launch(state, channel, plan).await {
         Ok(run) => reply(StatusCode::ACCEPTED, run),
         Err(failure) => launch_error(failure),
     }

@@ -38,7 +38,7 @@ pub struct ControlClient {
     token: Zeroizing<String>,
 }
 
-struct Service {
+pub(crate) struct Service {
     http: Client,
     origin: Url,
     audience: Id,
@@ -324,6 +324,10 @@ impl ControlClient {
         .await
     }
 
+    pub(crate) fn origin(&self) -> &Url {
+        &self.service.origin
+    }
+
     pub(crate) fn identity(&self) -> &LocalIdentity {
         &self.identity
     }
@@ -502,7 +506,7 @@ impl Service {
         })
     }
 
-    fn connection(origin: &str) -> io::Result<(Url, Client)> {
+    pub(crate) fn connection(origin: &str) -> io::Result<(Url, Client)> {
         if origin.len() > 512 {
             return Err(configuration());
         }

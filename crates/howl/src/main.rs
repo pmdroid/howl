@@ -237,6 +237,9 @@ async fn main() -> ExitCode {
         [group, action, state, config] if group == "webhook" && action == "run" => {
             webhooks::run(Path::new(state), Path::new(config)).await
         }
+        [group, action, args @ ..] if group == "webhook" && action == "relay" => {
+            run_webhook_relay(args).await
+        }
         [group, action, state, listen @ ..]
             if group == "webhook" && action == "receive" && listen.len() <= 1 =>
         {
@@ -399,6 +402,43 @@ async fn run_tasks(state: &OsStr, channel: &OsStr) -> io::Result<()> {
     };
     let answer = howl::task_threads::execute(Path::new(state), parse_id(channel)?, command).await?;
     print_json(answer)
+}
+
+async fn run_webhook_relay(args: &[OsString]) -> io::Result<()> {
+    use swarm::webhook::relay;
+    match args {
+        [action, state, rule, output] if action == "pair" => {
+            let mut token = zeroize::Zeroizing::new(String::new());
+            io::stdin().take(8194).read_to_string(&mut token)?;
+            relay::pair(
+                Path::new(state),
+                required_text(rule)?,
+                Path::new(output),
+                token.trim(),
+            )
+            .await?;
+            println!("Webhook relay sender paired.");
+        }
+        [action, directory] if action == "send" => {
+            let mut input = zeroize::Zeroizing::new(Vec::new());
+            io::stdin()
+                .take((swarm::webhook::MAX_BODY + 1) as u64)
+                .read_to_end(&mut input)?;
+            relay::send(Path::new(directory), &input).await?;
+            println!("Encrypted webhook delivery queued.");
+        }
+        [action, state] if action == "run" => relay::run(Path::new(state)).await?,
+        [action, state, rule] if action == "revoke" => {
+            relay::revoke(Path::new(state), required_text(rule)?).await?;
+            println!("Webhook relay route revoked.");
+        }
+        _ => {
+            return Err(invalid_input(
+                "use howl webhook relay pair, send, run, or revoke",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn run_swarm(args: &[OsString]) -> io::Result<()> {
