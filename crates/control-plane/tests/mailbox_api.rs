@@ -128,7 +128,7 @@ impl Server {
         proof: &Proof,
     ) -> Response {
         self.client
-            .post(format!("{}/v1/mailbox/{endpoint}", self.url))
+            .post(format!("{}/v1/{endpoint}", self.url))
             .bearer_auth(&actor.token)
             .header("howl-nonce", &proof.nonce)
             .header("howl-signature", &proof.signature)
@@ -143,7 +143,8 @@ impl Server {
         let proof = self
             .proof(actor, &format!("mailbox-{endpoint}"), &body)
             .await;
-        self.request(actor, endpoint, body, &proof).await
+        self.request(actor, &format!("mailbox/{endpoint}"), body, &proof)
+            .await
     }
 }
 
@@ -253,7 +254,7 @@ async fn enrolled_http_mailbox_retains_fetch_and_requires_exact_authorized_ack()
     .unwrap();
     assert_eq!(
         server
-            .request(&alice, "deposit", changed, &proof)
+            .request(&alice, "mailbox/deposit", changed, &proof)
             .await
             .status(),
         StatusCode::UNAUTHORIZED
@@ -278,14 +279,14 @@ async fn enrolled_http_mailbox_retains_fetch_and_requires_exact_authorized_ack()
     );
     assert_eq!(
         server
-            .request(&alice, "deposit", deposit_body.clone(), &proof)
+            .request(&alice, "mailbox/deposit", deposit_body.clone(), &proof)
             .await
             .status(),
         StatusCode::CREATED
     );
     assert_eq!(
         server
-            .request(&alice, "deposit", deposit_body, &proof)
+            .request(&alice, "mailbox/deposit", deposit_body, &proof)
             .await
             .status(),
         StatusCode::UNAUTHORIZED
@@ -365,6 +366,8 @@ async fn enrolled_http_mailbox_retains_fetch_and_requires_exact_authorized_ack()
         .unwrap();
     assert_eq!(final_inbox["envelopes"], json!([]));
 
+    webhook_relay(&server, &bob, &alice, &outside).await;
+
     pin_enrollment(
         &owner,
         EnrollmentPin {
@@ -378,6 +381,92 @@ async fn enrolled_http_mailbox_retains_fetch_and_requires_exact_authorized_ack()
     .unwrap();
     assert_eq!(
         server.send(&bob, "fetch", fetch).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+async fn webhook_relay(server: &Server, host: &Device, neighbor: &Device, outside: &Device) {
+    async fn signed(server: &Server, device: &Device, operation: &str, value: Value) -> Response {
+        let body = serde_json::to_vec(&value).unwrap();
+        let proof = server
+            .proof(device, &format!("webhook-relay-{operation}"), &body)
+            .await;
+        server
+            .request(device, &format!("webhook-relay/{operation}"), body, &proof)
+            .await
+    }
+    async fn queued(server: &Server, device: &Device) -> Value {
+        signed(server, device, "fetch", json!({"after":0}))
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    let route = hex::encode([66; 32]);
+    let token = hex::encode([67; 32]);
+    let digest = hex::encode(credential_digest(&token).unwrap());
+    let configure = json!({"route":route,"upload_digest":digest});
+    assert_eq!(
+        signed(server, host, "configure", configure.clone())
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        signed(server, outside, "configure", configure)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let ciphertext = [b"HWR1".as_slice(), &[42; 120]].concat();
+    let upload = || {
+        server
+            .client
+            .post(format!("{}/v1/webhook-relay/upload", server.url))
+            .body(ciphertext.clone())
+    };
+    assert_eq!(
+        upload()
+            .bearer_auth(&outside.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            upload().bearer_auth(&token).send().await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(queued(server, outside).await, json!([]));
+    assert_eq!(queued(server, neighbor).await, json!([]));
+    let pending = queued(server, host).await;
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    assert_eq!(pending[0]["ciphertext"], hex::encode(&ciphertext));
+    assert_eq!(pending[0]["route"], route);
+    let ack = json!({"id":pending[0]["id"]});
+    assert_eq!(
+        signed(server, neighbor, "ack", ack.clone()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(queued(server, host).await, pending);
+    assert_eq!(
+        signed(server, host, "ack", ack).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(queued(server, host).await, json!([]));
+    assert_eq!(
+        signed(server, host, "configure", json!({"route":route}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        upload().bearer_auth(token).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
 }

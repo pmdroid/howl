@@ -74,6 +74,9 @@ impl Session {
                     | "mailbox-range"
                     | "mailbox-ack"
                     | "mailbox-deposit"
+                    | "webhook-relay-configure"
+                    | "webhook-relay-fetch"
+                    | "webhook-relay-ack"
             )
     }
 }
