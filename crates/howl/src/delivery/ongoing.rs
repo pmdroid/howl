@@ -322,7 +322,9 @@ impl DeliveryStore {
                     continue;
                 }
                 let text: String = row.get(2)?;
-                if crate::attachments::is_notice(&text) {
+                if crate::attachments::is_notice(&text)
+                    || text.starts_with(crate::agent_catalog::PREFIX)
+                {
                     continue;
                 }
                 let target = row.get::<_, Option<Id>>(4)?;

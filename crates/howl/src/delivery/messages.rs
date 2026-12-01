@@ -37,6 +37,7 @@ const MESSAGES: &str = "
     LEFT JOIN channel_event_addresses e ON e.cursor = i.id
     LEFT JOIN integration_events g ON g.cursor = i.id
     WHERE substr(i.stream, 1, 32) = ?1 AND i.body IS NOT NULL
+    AND NOT (i.kind = 1 AND instr(i.body, ':howl-catalog/v1 ') = 1)
     AND NOT EXISTS (
         SELECT 1 FROM channel_tasks t WHERE t.cursor = i.id AND
         (t.kind IN (1, 3) OR (t.kind = 2 AND NOT EXISTS (
@@ -47,6 +48,29 @@ const MESSAGES: &str = "
     )";
 
 impl DeliveryStore {
+    pub(crate) fn agent_catalog(
+        &self,
+        channel: Id,
+        epoch: u64,
+        publisher: Id,
+    ) -> Result<Option<String>> {
+        let prefix = crate::agent_catalog::PREFIX;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT substr(i.body, length(?4) + 1) FROM inbox i
+             JOIN channel_event_addresses e ON e.cursor = i.id AND e.recipient IS NULL
+             LEFT JOIN integration_events g ON g.cursor = i.id
+             WHERE substr(i.stream, 1, 32) = ?1 AND substr(i.stream, 65, 32) = ?3
+               AND i.epoch = ?2 AND i.kind = 1 AND g.actor IS NULL
+               AND instr(i.body, ?4) = 1
+             ORDER BY i.sequence DESC LIMIT 1",
+                params![channel, epoch.to_be_bytes(), publisher, prefix],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn read_attachment(
         &self,
         cursor: u64,

@@ -406,7 +406,7 @@ impl Chat {
             (
                 index,
                 Outcome::Open(
-                    Session::start(state, driver, executable, folder, model)
+                    Session::start(state, driver, executable, folder, model, Vec::new())
                         .await
                         .map(Box::new),
                     text,

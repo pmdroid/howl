@@ -7,7 +7,7 @@ use std::{
 };
 
 use howl::{
-    HELP,
+    HELP, agent_catalog,
     channel::{Channel, MAX_MANIFEST_LEN},
     control_client, discovery_client,
     identity::{LocalIdentity, PeerCertificate, PeerTrust},
@@ -39,6 +39,48 @@ async fn main() -> ExitCode {
         }
         [group, action, state, driver, image] if group == "agent" && action == "serve" => {
             serve_agent(Path::new(state), driver, image).await
+        }
+        [group, action, state, channel] if group == "catalog" && action == "publish" => {
+            match parse_id(channel) {
+                Ok(channel) => {
+                    let mut bytes = Vec::new();
+                    match io::stdin().take(24 * 1024 + 1).read_to_end(&mut bytes) {
+                        Ok(_) => agent_catalog::publish(Path::new(state), channel, &bytes)
+                            .await
+                            .map(|receipt| println!("{receipt}")),
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
+        [group, action, state, channel, publisher] if group == "catalog" && action == "show" => {
+            parse_id(channel)
+                .and_then(|channel| {
+                    agent_catalog::show(Path::new(state), channel, parse_id(publisher)?)
+                })
+                .and_then(print_json)
+        }
+        [group, action, state, channel, publisher, entry, digest]
+            if group == "catalog" && action == "approve" =>
+        {
+            let mut bytes = Vec::new();
+            io::stdin()
+                .take(24 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .and_then(|_| {
+                    agent_catalog::approve(
+                        Path::new(state),
+                        parse_id(channel)?,
+                        parse_id(publisher)?,
+                        required_text(entry)?,
+                        parse_id(digest)?,
+                        &bytes,
+                    )
+                })
+        }
+        [group, action, state, entry] if group == "catalog" && action == "unapprove" => {
+            required_text(entry).and_then(|entry| agent_catalog::unapprove(Path::new(state), entry))
         }
         [group, action, state] if group == "worker" && action == "check" => {
             howl::microvm::check(Path::new(state))

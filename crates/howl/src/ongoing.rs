@@ -598,7 +598,12 @@ struct FinishedTurn {
     id: i64,
     text: String,
     success: bool,
-    session: Option<ManagedSession>,
+    session: Option<TurnSession>,
+}
+
+struct TurnSession {
+    session: ManagedSession,
+    catalog: Option<Id>,
 }
 
 async fn stop_turns(
@@ -691,7 +696,7 @@ async fn turn<F>(
     conversation: &Conversation,
     thread: OngoingThread,
     input: &OngoingInput,
-    session: &mut Option<ManagedSession>,
+    session: &mut Option<TurnSession>,
     stopping: &mut watch::Receiver<()>,
 ) -> io::Result<String>
 where
@@ -699,12 +704,25 @@ where
 {
     let channel_mode = input.source.in_channel();
     let run = async {
-        let text = context::build(context, conversation, thread, input).await?;
+        let catalog = crate::agent_catalog::resolve(
+            &context.state,
+            *context.identity.certificate().device_id(),
+            thread.channel,
+        )?;
+        if session
+            .as_ref()
+            .is_some_and(|current| current.catalog != catalog.fingerprint)
+        {
+            close(session).await;
+        }
+        let text = context::build(context, conversation, thread, input, &catalog.skills).await?;
         if session.is_none() {
             let snapshot =
                 Snapshot::from_repository(&conversation.repository, &conversation.revision)
                     .map_err(io::Error::other)?;
-            let mut harness = (context.harness)()?;
+            let mut harness = (context.harness)()?
+                .with_catalog_servers(catalog.servers)
+                .map_err(io::Error::other)?;
             if (thread.origin.is_none() && conversation.channel_replies.is_some())
                 || (!channel_mode && !conversation.peers.is_empty())
             {
@@ -723,8 +741,8 @@ where
                     channel_mode,
                 ));
             }
-            *session = Some(
-                ManagedSession::start(
+            *session = Some(TurnSession {
+                session: ManagedSession::start(
                     &context.state.join("ongoing-acp"),
                     &context.observer,
                     snapshot,
@@ -732,13 +750,14 @@ where
                 )
                 .await
                 .map_err(io::Error::other)?,
-            );
+                catalog: catalog.fingerprint,
+            });
         }
         let session = session
             .as_ref()
             .ok_or_else(|| io::Error::other("ACP session unavailable"))?;
-        session.conversation_source(input.source, input.id);
-        session.prompt_text(text, TURN_LIMIT).await
+        session.session.conversation_source(input.source, input.id);
+        session.session.prompt_text(text, TURN_LIMIT).await
     };
     tokio::pin!(run);
     let mut guard = interval(TICK);
@@ -768,15 +787,19 @@ where
     }
 }
 
-async fn close(session: &mut Option<ManagedSession>) {
+async fn close(session: &mut Option<TurnSession>) {
     if let Some(session) = session.take() {
-        let _ = timeout(Duration::from_secs(2), session.cancel()).await;
-        let _ = timeout(Duration::from_secs(5), async {
-            let _ = session.close().await;
-            let _ = session.wait_for_observer_stop().await;
-        })
-        .await;
+        close_managed(session.session).await;
     }
+}
+
+async fn close_managed(session: ManagedSession) {
+    let _ = timeout(Duration::from_secs(2), session.cancel()).await;
+    let _ = timeout(Duration::from_secs(5), async {
+        let _ = session.close().await;
+        let _ = session.wait_for_observer_stop().await;
+    })
+    .await;
 }
 
 fn decode_id<'de, D: Deserializer<'de>>(input: D) -> Result<Id, D::Error> {

@@ -324,6 +324,39 @@ Enroll laptops and other chat clients as their own devices in the same network. 
 howl mesh run --client-only "$HOWL_CLIENT_STATE" -
 ```
 
+### Share MCP servers and skills with agents
+
+Choose a shared channel that includes the agent devices. In the Mac app, open **Agent catalog**, choose that channel, add entries, and publish. Each entry sets the eligible agent devices and conversation channels. When both scopes are set, both must match. An omitted scope means all and an empty list means none.
+
+For CLI publishing, save a catalog in this format. Put the real agent device IDs and channel IDs in the scope arrays.
+
+```json
+{
+  "entries": [
+    { "name": "incident-tools", "kind": "mcp", "channels": ["<triage-channel-id>"] },
+    { "name": "review-checklist", "kind": "skill", "agents": ["<review-agent-device-id>"] }
+  ]
+}
+```
+
+```sh
+howl catalog publish "$PUBLISHER_STATE" "$CATALOG_CHANNEL" < catalog.json
+```
+
+On each agent host, use the channel ID and publisher device ID from **Host approval details**. Verify the publisher against the workspace device list. Inspect the catalog and use each entry's displayed digest to approve that version.
+
+```sh
+howl catalog show "$AGENT_STATE" "$CATALOG_CHANNEL" "$PUBLISHER_DEVICE"
+printf '%s\n' '{"kind":"http","url":"http://127.0.0.1:9010/mcp"}' |
+  howl catalog approve "$AGENT_STATE" "$CATALOG_CHANNEL" "$PUBLISHER_DEVICE" incident-tools "$MCP_ENTRY_DIGEST"
+printf '%s\n' '{"kind":"skill","file":"/path/to/review-checklist/SKILL.md"}' |
+  howl catalog approve "$AGENT_STATE" "$CATALOG_CHANNEL" "$PUBLISHER_DEVICE" review-checklist "$SKILL_ENTRY_DIGEST"
+```
+
+For a locally installed stdio MCP server, use a binding such as `{"kind":"stdio","command":"/path/to/server","args":[]}`. For an HTTP bearer credential, add a `bearer_file` field with the name of a mode `600` file in the agent state directory. The encrypted catalog carries entry names, kinds, and scopes. Commands, endpoints, credentials, and skill file paths stay on the agent host.
+
+Changes to a published entry require fresh approval for that entry. Use `howl catalog unapprove "$AGENT_STATE" ENTRY` to remove its approval from the host. Ongoing conversations refresh their ACP session on the next turn when their approved tools change. Automatic task pickup uses the approvals in effect when the task starts.
+
 ### Select the host model and compaction threshold
 
 Each agent reads the top-level `model` and `context` fields in its own `conversations.json` at startup. Keep the existing `conversations` array. For example, the following settings pin a Codex node and give it a 332,500-token prompt budget.
