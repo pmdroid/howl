@@ -31,6 +31,7 @@ use crate::{
 pub(super) enum Command {
     Overview,
     ChatOverview,
+    MeshStatus,
     ChatCreate {
         source: String,
         nonce: String,
@@ -205,6 +206,7 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
     let state = &web.directory;
     let interaction = LocalInteraction::new(state);
     let receipt = match input {
+        Command::MeshStatus => return Ok(json!({ "running": node::mesh_running(state).await? })),
         Command::ChatSend {
             channel,
             peer,
@@ -567,7 +569,8 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         | Command::ManageTask { .. }
         | Command::DeviceRequests
         | Command::ApproveDevice { .. }
-        | Command::DenyDevice { .. } => Err(io::Error::other("Invalid local command")),
+        | Command::DenyDevice { .. }
+        | Command::MeshStatus => Err(io::Error::other("Invalid local command")),
     }
 }
 
