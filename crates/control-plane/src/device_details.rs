@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
@@ -19,8 +22,83 @@ use crate::{ControlPlane, Error, Id, Result, network, proof, web_login};
 
 pub(crate) fn routes() -> Router<Arc<ControlPlane>> {
     Router::new()
+        .route("/api/devices/mesh", get(mesh))
         .route("/api/devices/{device}", get(read))
         .route("/api/devices/{device}/name", post(rename))
+}
+
+#[derive(Serialize)]
+struct MeshDevice {
+    id: String,
+    name: String,
+    online: Option<bool>,
+    last_seen_at: Option<String>,
+    connections: Vec<PeerPath>,
+}
+
+async fn mesh(
+    State(control): State<Arc<ControlPlane>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<MeshDevice>>> {
+    let github = web_login::owner(&control, &headers).await?;
+    let mut conn = control.pool.get().await?;
+    let tx = conn.transaction().await?;
+    let Some(snapshot) = network::hosted(&tx, github)
+        .await?
+        .and_then(|network| network.snapshot)
+    else {
+        return Ok(Json(Vec::new()));
+    };
+    let members = snapshot
+        .devices
+        .iter()
+        .map(|member| {
+            member
+                .identity()
+                .map(|peer| peer.device_id().to_vec())
+                .map_err(|_| Error::Internal)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let approved: HashSet<_> = members.iter().map(hex::encode).collect();
+    let (account, head, designation) = snapshot.pin().map_err(|_| Error::Internal)?;
+    let rows = tx.query(
+        "SELECT member.device_id, d.name,
+            m.seen_at > clock_timestamp() - interval '35 seconds',
+            to_char(m.seen_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), m.paths
+         FROM unnest($5::bytea[]) AS member(device_id)
+         LEFT JOIN howl_control.device_details d ON d.github_id=$1 AND d.device_id=member.device_id
+         LEFT JOIN howl_control.enrolled_devices e ON e.account_id=$2 AND e.device_id=member.device_id
+             AND e.authority_head=$3 AND e.designation_digest=$4
+         LEFT JOIN howl_control.mesh_status m ON m.account_id=e.account_id AND m.device_id=e.device_id
+             AND m.authority_head=e.authority_head AND m.designation_digest=e.designation_digest
+             AND m.device_sequence=e.sequence
+         ORDER BY lower(d.name), member.device_id",
+        &[&github, &&account[..], &&head[..], &&designation[..], &members],
+    ).await?;
+    tx.commit().await?;
+    let devices = rows
+        .into_iter()
+        .map(|row| {
+            let device = crate::id(&row, 0)?;
+            let online = row.get(2);
+            let mut connections: Vec<PeerPath> = if online == Some(true) {
+                serde_json::from_value(row.get(4)).map_err(|_| Error::Internal)?
+            } else {
+                Vec::new()
+            };
+            connections.retain(|path| approved.contains(&path.device));
+            Ok(MeshDevice {
+                id: hex::encode(device),
+                name: row
+                    .get::<_, Option<String>>(1)
+                    .unwrap_or_else(|| default_name(&device)),
+                online,
+                last_seen_at: row.get(3),
+                connections,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Json(devices))
 }
 
 pub(crate) fn default_name(id: &Id) -> String {
