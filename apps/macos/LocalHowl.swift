@@ -110,6 +110,7 @@ struct WorkList: Decodable { let tasks: [WorkItem] }
 struct WorkThread: Decodable { let thread: WorkItem }
 struct Receipt: Decodable { let id: String }
 struct EmptyResponse: Decodable {}
+struct MeshStatus: Decodable { let running: Bool }
 
 struct HowlFailure: LocalizedError {
     let message: String

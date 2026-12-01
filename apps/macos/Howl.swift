@@ -68,7 +68,11 @@ struct Workspace: View {
         .task {
             await state.connect(profile: state.profile, origin: state.configuredOrigin)
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(4)); try await state.refreshOverview() }
+                do {
+                    try await Task.sleep(for: .seconds(4))
+                    try await state.refreshOverview()
+                    await state.startMesh()
+                }
                 catch { if !Task.isCancelled { state.connectionNotice = error.localizedDescription } }
             }
         }
@@ -78,7 +82,7 @@ struct Workspace: View {
                 do {
                     try await state.refreshMessages(selected, markRead: NSApplication.shared.isActive)
                     try await state.refreshTasks(selected)
-                    if !Task.isCancelled { state.connectionNotice = nil }
+                    if !Task.isCancelled, state.meshConnected { state.connectionNotice = nil }
                 } catch {
                     if !Task.isCancelled { state.connectionNotice = error.localizedDescription }
                 }

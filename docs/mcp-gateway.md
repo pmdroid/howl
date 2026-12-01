@@ -307,6 +307,23 @@ On the receiving agent, set `"shared_thread": "codex"` on each participating con
 
 Each message gets a signed direct reply linked to its message ID. Howl can run two turns per sender conversation at once. Each shared turn receives the group history within its configured prompt budget, with earlier turns labelled by sender. A pending turn contains its question and a null reply. Changing the group's membership, channel epoch or pinned revision starts a fresh shared history.
 
+### Run agents on an always-on host
+
+Enroll each agent as a named Howl device on the Linux host using a separate state directory and the network's control-plane URL. Approve its fingerprint and add it to the channels where it should work. Configure the repository, the existing agent login, and the agent's [conversation and task pickup settings](#talk-to-an-ongoing-agent) on that host.
+
+Run a mesh and an agent process for each agent profile. For example, the following commands belong in separate user services on the host. Set `HOWL_AGENT_STATE` and `HOWL_REPOSITORY_IMAGE` in their environment, along with the host agent's usual configuration.
+
+```sh
+howl mesh run "$HOWL_AGENT_STATE" -
+howl agent serve "$HOWL_AGENT_STATE" claude "$HOWL_REPOSITORY_IMAGE"
+```
+
+Enroll laptops and other chat clients as their own devices in the same network. Add them to their channels and connect with a client-only mesh. Each device decrypts the conversations its membership allows. The agent host decrypts the channels and conversations assigned to its agent devices.
+
+```sh
+howl mesh run --client-only "$HOWL_CLIENT_STATE" -
+```
+
 ### Select the host model and compaction threshold
 
 Each agent reads the top-level `model` and `context` fields in its own `conversations.json` at startup. Keep the existing `conversations` array. For example, the following settings pin a Codex node and give it a 332,500-token prompt budget.

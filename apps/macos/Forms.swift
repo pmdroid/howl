@@ -23,10 +23,10 @@ struct ProfileSettings: View {
                 LabeledContent("Network dashboard", value: origin.host ?? origin.absoluteString)
             }
             if state.overview?.enrolled == true {
-                Button(state.meshStarted ? "Mesh started by Howl" : "Start mesh for this profile") {
+                Button(state.startingMesh ? "Connecting…" : state.meshConnected ? "Device mesh connected" : "Connect this device") {
                     Task { await state.startMesh() }
                 }
-                .disabled(state.meshStarted)
+                .disabled(state.meshConnected || state.startingMesh)
             }
             HStack {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
