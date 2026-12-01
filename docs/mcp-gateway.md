@@ -299,31 +299,7 @@ Pair into a fresh private directory to rotate the upload credential. Use `howl w
 
 ### Receive Linear, Sentry, and Datadog webhooks
 
-Pair a relay sender for each provider's Howl rule. Put the sender directories on the machine that receives provider webhooks. Create a private configuration directory with mode `700` and save the following as `ingress.json` with mode `600`. Include the providers you want to enable. The sender paths are relative to this directory or absolute.
-
-```json
-{
-  "routes": {
-    "linear": { "sender": "linear-sender" },
-    "sentry": { "sender": "sentry-sender" },
-    "datadog": { "sender": "datadog-sender" }
-  }
-}
-```
-
-Store each webhook credential in a separate file with mode `600` beside `ingress.json`. Use the Linear signing secret in `linear.secret`, the Sentry Internal Integration Client Secret in `sentry.secret`, and a random token in `datadog.secret`. Restart the receiver after changing a credential or route.
-
-Run `howl webhook relay ingress ./ingress` and proxy the `/howl-webhooks/` prefix through HTTPS to `127.0.0.1:8486`, preserving the full path. Set the provider URLs to that prefix followed by `linear`, `sentry`, or `datadog`. In Linear, subscribe to Issue events. In Sentry, subscribe to Issues or select the Internal Integration in the Issue Alert action. For Datadog, send `Authorization: Bearer <token>` as a custom header and use this JSON payload.
-
-```json
-{
-  "event_id": "$ID",
-  "monitor_id": "$ALERT_ID",
-  "title": "$EVENT_TITLE"
-}
-```
-
-The receiver verifies the provider credential and sends the issue or alert reference through the encrypted relay. Configure the read-only source credentials on the Howl launch device to fetch the full report. To triage from the webhook title itself, set `"include_summary": true` on that provider's route. The launch device uses the included title as the report when one is available.
+Run `howl webhook relay ingress` on the HTTPS ingress host. It verifies each provider's credential and forwards the issue or alert reference through a paired encrypted sender. The launch device uses its read-only source credentials to fetch the report and start the recipe. The [provider webhook deployment example](../deploy/provider-webhooks/README.md) includes configuration files, a scoped Tailscale Funnel route, and delivery checks.
 
 ### Share a thread with an agent
 
