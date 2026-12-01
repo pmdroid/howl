@@ -146,16 +146,6 @@ struct LocalHowl {
         self.token = token
     }
 
-    func browserURL(approvals: Bool = false) -> URL {
-        var components = URLComponents()
-        components.scheme = origin.scheme
-        components.host = origin.host
-        components.port = origin.port
-        components.path = approvals ? "/devices" : "/"
-        components.fragment = token
-        return components.url ?? origin
-    }
-
     func call<Response: Decodable>(_ action: String, _ fields: [String: Any] = [:]) async throws -> Response {
         var body = fields
         body["action"] = action

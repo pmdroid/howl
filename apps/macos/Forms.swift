@@ -1,6 +1,63 @@
 import AppKit
 import SwiftUI
 
+struct ChannelSearch: View {
+    let api: LocalHowl
+    let channel: Channel
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var matches: [String]?
+    @State private var issue: String?
+    @State private var searching = false
+
+    private struct Results: Decodable { let matches: [String] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Search #\(channel.name)").font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            HStack {
+                TextField("Find messages", text: $query).textFieldStyle(.roundedBorder).onSubmit(search)
+                Button("Search", action: search).disabled(searching || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let issue { Text(issue).foregroundStyle(Theme.warning) }
+            if searching { ProgressView().controlSize(.small) }
+            if let matches {
+                if matches.isEmpty { Text("No matching messages.").foregroundStyle(Theme.muted) }
+                else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(Array(matches.enumerated()), id: \.offset) { _, text in
+                                MessageText(text: text)
+                                rule()
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }.padding(18).frame(width: 470, height: 370)
+    }
+
+    private func search() {
+        let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !searching, !phrase.isEmpty else { return }
+        searching = true
+        matches = nil
+        issue = nil
+        Task {
+            defer { searching = false }
+            do {
+                let result: Results = try await api.call("search", ["channel": channel.id, "query": phrase])
+                matches = result.matches
+            } catch { issue = error.localizedDescription }
+        }
+    }
+}
+
 struct ProfileSettings: View {
     let state: WorkspaceState
     @Environment(\.dismiss) private var dismiss
