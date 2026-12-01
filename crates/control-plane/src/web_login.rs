@@ -9,7 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{ControlPlane, Error, Id, Result, account_network, credential_digest, proof, random};
@@ -17,11 +17,14 @@ use crate::{ControlPlane, Error, Id, Result, account_network, credential_digest,
 const LOGIN: &str = "__Host-howl-login";
 const OWNER: &str = "__Host-howl-owner";
 const CALLBACK: &str = "/login/github/callback";
+const NATIVE_CALLBACK: &str = "howl-workspace://signin";
 
 pub(crate) fn routes() -> Router<Arc<ControlPlane>> {
     Router::new()
         .route("/login/github", get(start))
+        .route("/login/native", get(native_start))
         .route(CALLBACK, get(callback))
+        .route("/api/native/session", post(native_session))
         .route("/logout", post(logout))
         .route("/api/session", get(session))
         .layer(middleware::map_response(
@@ -81,7 +84,23 @@ fn set_cookie(response: &mut Response, name: &str, value: &str, lifetime: u32) -
 }
 
 async fn start(State(control): State<Arc<ControlPlane>>) -> Result<Response> {
-    let redirect = format!("{}{CALLBACK}", origin(&control)?);
+    start_login(&control, None).await
+}
+
+#[derive(Deserialize)]
+struct NativeStart {
+    challenge: String,
+}
+
+async fn native_start(
+    State(control): State<Arc<ControlPlane>>,
+    Query(params): Query<NativeStart>,
+) -> Result<Response> {
+    start_login(&control, Some(proof::decode(&params.challenge)?)).await
+}
+
+async fn start_login(control: &ControlPlane, challenge: Option<Id>) -> Result<Response> {
+    let redirect = format!("{}{CALLBACK}", origin(control)?);
     let state = random()?;
     let verifier = Zeroizing::new(hex::encode(random()?));
     let digest = proof::hash(verifier.as_bytes());
@@ -98,9 +117,9 @@ async fn start(State(control): State<Arc<ControlPlane>>) -> Result<Response> {
     )
     .await?;
     tx.execute(
-        "INSERT INTO howl_control.web_logins (state_digest,verifier_digest,expires_at)
-         VALUES ($1,$2,now()+interval '10 minutes')",
-        &[&&proof::hash(&state)[..], &&digest[..]],
+        "INSERT INTO howl_control.web_logins (state_digest,verifier_digest,expires_at,native_challenge)
+         VALUES ($1,$2,now()+interval '10 minutes',$3)",
+        &[&&proof::hash(&state)[..], &&digest[..], &challenge.as_ref().map(|value| value.as_slice())],
     )
     .await?;
     tx.commit().await?;
@@ -127,17 +146,21 @@ async fn callback(
         .pool
         .get()
         .await?
-        .execute(
+        .query_opt(
             "DELETE FROM howl_control.web_logins WHERE state_digest=$1 AND verifier_digest=$2
-         AND expires_at > now()",
+         AND expires_at > now() RETURNING native_challenge",
             &[&&state[..], &&proof::hash(verifier.as_bytes())[..]],
         )
-        .await?;
-    if consumed != 1 {
-        return Err(Error::Unauthorized);
-    }
+        .await?
+        .ok_or(Error::Unauthorized)?;
+    let native_challenge = consumed.get::<_, Option<&[u8]>>(0);
     let Some(code) = params.code.filter(|v| !v.is_empty() && v.len() <= 256) else {
-        let mut response = Redirect::to("/devices").into_response();
+        let target = if native_challenge.is_some() {
+            "howl-workspace://signin?error=cancelled"
+        } else {
+            "/devices"
+        };
+        let mut response = Redirect::to(target).into_response();
         set_cookie(&mut response, LOGIN, "", 0)?;
         return Ok(response);
     };
@@ -152,9 +175,30 @@ async fn callback(
         &[&github_id, &user.login],
     )
     .await?;
-    if let Ok(old) = session_digest(&headers) {
+    if let Some(challenge) = native_challenge {
+        let code = Zeroizing::new(random()?);
         tx.execute(
-            "DELETE FROM howl_control.web_sessions WHERE token_digest=$1",
+            "DELETE FROM howl_control.native_login_grants WHERE expires_at <= now()",
+            &[],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO howl_control.native_login_grants (code_digest,challenge,github_id,github_login,expires_at)
+             VALUES ($1,$2,$3,$4,now()+interval '1 minute')",
+            &[&&proof::hash(&code[..])[..], &challenge, &github_id, &user.login],
+        ).await?;
+        tx.commit().await?;
+        let mut response = Redirect::to(&format!(
+            "{NATIVE_CALLBACK}?code={}",
+            hex::encode(&code[..])
+        ))
+        .into_response();
+        set_cookie(&mut response, LOGIN, "", 0)?;
+        return Ok(response);
+    }
+    if let Ok(old) = cookie(&headers, OWNER).and_then(credential_digest) {
+        tx.execute(
+            "DELETE FROM howl_control.web_sessions WHERE token_digest=$1 AND NOT native",
             &[&&old[..]],
         )
         .await?;
@@ -178,8 +222,62 @@ async fn callback(
     Ok(response)
 }
 
-fn session_digest(headers: &HeaderMap) -> Result<Id> {
-    credential_digest(cookie(headers, OWNER)?).map_err(|_| Error::Unauthorized)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeExchange {
+    code: String,
+    verifier: String,
+}
+
+#[derive(Serialize)]
+struct NativeSession {
+    token: String,
+    github_login: Option<String>,
+}
+
+async fn native_session(
+    State(control): State<Arc<ControlPlane>>,
+    axum::Json(exchange): axum::Json<NativeExchange>,
+) -> Result<axum::Json<NativeSession>> {
+    origin(&control)?;
+    let code = credential_digest(&exchange.code).map_err(|_| Error::Unauthorized)?;
+    let challenge = credential_digest(&exchange.verifier).map_err(|_| Error::Unauthorized)?;
+    let mut connection = control.pool.get().await?;
+    let tx = connection.transaction().await?;
+    let grant = tx.query_opt(
+        "DELETE FROM howl_control.native_login_grants WHERE code_digest=$1 AND challenge=$2 AND expires_at>now()
+         RETURNING github_id,github_login",
+        &[&&code[..], &&challenge[..]],
+    ).await?.ok_or(Error::Unauthorized)?;
+    let github_id: i64 = grant.get(0);
+    let github_login: Option<String> = grant.get(1);
+    let token = Zeroizing::new(random()?);
+    tx.execute(
+        "DELETE FROM howl_control.web_sessions WHERE expires_at <= now()",
+        &[],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO howl_control.web_sessions (token_digest,github_id,github_login,expires_at,native)
+         VALUES ($1,$2,$3,now()+interval '12 hours',true)",
+        &[&&proof::hash(&token[..])[..], &github_id, &github_login],
+    ).await?;
+    tx.commit().await?;
+    Ok(axum::Json(NativeSession {
+        token: hex::encode(&token[..]),
+        github_login,
+    }))
+}
+
+fn session_credential(headers: &HeaderMap) -> Result<(Id, bool)> {
+    let native = headers.contains_key(header::AUTHORIZATION);
+    let token = if native {
+        crate::bearer(headers)?
+    } else {
+        cookie(headers, OWNER)?
+    };
+    let digest = credential_digest(token).map_err(|_| Error::Unauthorized)?;
+    Ok((digest, native))
 }
 
 pub(crate) async fn owner(control: &ControlPlane, headers: &HeaderMap) -> Result<i64> {
@@ -193,10 +291,10 @@ pub(crate) struct Viewer {
 
 pub(crate) async fn viewer(control: &ControlPlane, headers: &HeaderMap) -> Result<Viewer> {
     origin(control)?;
-    let digest = session_digest(headers)?;
+    let (digest, native) = session_credential(headers)?;
     let row = control.pool.get().await?.query_opt(
-        "SELECT github_id, github_login FROM howl_control.web_sessions WHERE token_digest=$1 AND expires_at > now()",
-        &[&&digest[..]],
+        "SELECT github_id, github_login FROM howl_control.web_sessions WHERE token_digest=$1 AND native=$2 AND expires_at > now()",
+        &[&&digest[..], &native],
     ).await?.ok_or(Error::Unauthorized)?;
     Ok(Viewer {
         github: row.get(0),
@@ -223,16 +321,19 @@ async fn session(
 
 async fn logout(State(control): State<Arc<ControlPlane>>, headers: HeaderMap) -> Result<Response> {
     same_origin(&control, &headers)?;
-    let digest = session_digest(&headers)?;
+    let (digest, native) = session_credential(&headers)?;
     control
         .pool
         .get()
         .await?
         .execute(
-            "DELETE FROM howl_control.web_sessions WHERE token_digest=$1",
-            &[&&digest[..]],
+            "DELETE FROM howl_control.web_sessions WHERE token_digest=$1 AND native=$2",
+            &[&&digest[..], &native],
         )
         .await?;
+    if native {
+        return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+    }
     let mut response = Redirect::to("/devices").into_response();
     set_cookie(&mut response, OWNER, "", 0)?;
     set_cookie(&mut response, LOGIN, "", 0)?;
