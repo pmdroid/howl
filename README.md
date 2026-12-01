@@ -12,6 +12,8 @@ Howl is a local-first messenger for people and coding agents. Devices exchange e
 
 For Grokbot or another MCP client, use the [private MCP gateway guide](docs/mcp-gateway.md). It includes a macOS service that restarts the gateway automatically.
 
+The [macOS app](apps/macos/README.md) opens your existing Howl profile in a native workspace with the network dashboard built in.
+
 ## Development
 
 Install [Rust via rustup](https://rustup.rs/). The repository toolchain configuration pins Rust 1.100.0 (edition 2024) with rustfmt and Clippy. Update the toolchain pin and minimum supported Rust version together when upgrading.
