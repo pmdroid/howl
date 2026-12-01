@@ -405,7 +405,7 @@ async fn run_tasks(state: &OsStr, channel: &OsStr) -> io::Result<()> {
 }
 
 async fn run_webhook_relay(args: &[OsString]) -> io::Result<()> {
-    use swarm::webhook::relay;
+    use swarm::webhook::{ingress, relay};
     match args {
         [action, state, rule, output] if action == "pair" => {
             let mut token = zeroize::Zeroizing::new(String::new());
@@ -427,6 +427,17 @@ async fn run_webhook_relay(args: &[OsString]) -> io::Result<()> {
             relay::send(Path::new(directory), &input).await?;
             println!("Encrypted webhook delivery queued.");
         }
+        [action, directory, address @ ..] if action == "ingress" && address.len() <= 1 => {
+            let address = address
+                .first()
+                .map(|value| required_text(value))
+                .transpose()?;
+            ingress::serve(
+                Path::new(directory),
+                address.unwrap_or(ingress::DEFAULT_BIND),
+            )
+            .await?;
+        }
         [action, state] if action == "run" => relay::run(Path::new(state)).await?,
         [action, state, rule] if action == "revoke" => {
             relay::revoke(Path::new(state), required_text(rule)?).await?;
@@ -434,7 +445,7 @@ async fn run_webhook_relay(args: &[OsString]) -> io::Result<()> {
         }
         _ => {
             return Err(invalid_input(
-                "use howl webhook relay pair, send, run, or revoke",
+                "use howl webhook relay pair, send, ingress, run, or revoke",
             ));
         }
     }
