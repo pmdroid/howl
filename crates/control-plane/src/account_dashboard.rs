@@ -33,6 +33,15 @@ pub(crate) fn routes() -> Router<Arc<ControlPlane>> {
                 )
             }),
         )
+        .route(
+            "/assets/mesh-map.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/mesh-map.js"),
+                )
+            }),
+        )
         .route("/link", get(page))
         .route(
             "/assets/devices.css",

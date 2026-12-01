@@ -38,6 +38,27 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 #link-choice .actions { flex-wrap: wrap; margin-top: 0; }
 #network { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: .3rem .8rem; padding: .75rem .9rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 #network code, .device-id, .detail-list code { font-size: .81rem; }
+#mesh-map { margin-top: 1rem; }
+#mesh-map > summary { width: fit-content; }
+#mesh-map-status { margin: .35rem 0; }
+.mesh-legend, .mesh-device-summary, #mesh-map-devices li li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem 1rem; }
+.mesh-legend { margin: .35rem 0 .6rem; font: .8rem/1.5 var(--font-terminal); }
+.mesh-legend span:nth-child(-n+2)::before { content: ""; display: inline-block; width: 1.25rem; margin-right: .45rem; border-top: 2px solid var(--primary); vertical-align: .22em; }
+.mesh-legend span:nth-child(2)::before { border-top-style: dashed; border-color: #ceacef; }
+.mesh-diagram { max-height: 28rem; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+#mesh-map-diagram { display: block; width: 100%; min-width: 28rem; max-width: 44rem; margin-inline: auto; }
+.mesh-path { fill: none; stroke: var(--primary); stroke-width: 1.4; }
+.mesh-path-relay { stroke: #ceacef; stroke-dasharray: 5 4; }
+.mesh-node { fill: var(--surface); stroke: var(--muted-foreground); stroke-width: 2; }
+.mesh-node.online { fill: var(--primary); stroke: var(--surface); }
+#mesh-map-diagram text { fill: var(--foreground); font: 12px var(--font-terminal); unicode-bidi: plaintext; }
+#mesh-map-diagram a:is(:hover, :focus-visible) text { fill: var(--primary); text-decoration: underline; }
+#mesh-map-devices { margin-top: .65rem; }
+#mesh-map-devices > li { padding: .6rem 0; border-bottom: 1px solid var(--border); }
+#mesh-map-devices time, #mesh-map-devices li li, #mesh-map-devices [data-state="unknown"] { color: var(--muted-foreground); }
+.mesh-device-summary { font: .83rem/1.5 var(--font-terminal); }
+#mesh-map-devices ul { margin: .35rem 0 0 .85rem; font: .78rem/1.5 var(--font-terminal); }
+.mesh-device-summary a, #mesh-map-devices li li a { overflow-wrap: anywhere; }
 .dashboard-sections { display: grid; gap: 1.5rem; align-items: start; margin-top: 1.3rem; }
 .dashboard-sections:has(#team:not([hidden])) { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); }
 .device-listing { min-width: 0; }

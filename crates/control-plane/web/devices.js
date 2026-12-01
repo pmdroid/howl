@@ -1,4 +1,5 @@
 import { deviceName, fillIdentity, resumeKey } from "./device-identity.js";
+import { installMeshMap } from "./mesh-map.js";
 
 const element = id => document.getElementById(id);
 let busy = false;
@@ -76,6 +77,7 @@ function signedOut() {
   element("pending").replaceChildren();
   element("approved").replaceChildren();
   element("dashboard").hidden = true;
+  element("mesh-map").open = false;
   element("link-choice").hidden = true;
   showTeamForm(false);
   element("logout").hidden = true;
@@ -111,6 +113,7 @@ function render(view) {
   element("dashboard").hidden = false;
   element("logout").hidden = false;
   element("network").hidden = !view.network;
+  element("mesh-map").hidden = !view.network;
   if (!view.network) element("mailbox").hidden = true;
   element("network").querySelector("code").textContent = view.network || "";
   element("transfer").hidden = view.account_managed;
@@ -350,6 +353,7 @@ element("copy-invite").addEventListener("click", () => run(async () => {
 }));
 element("mailbox").addEventListener("click", () => run(() => mailboxSetting(!mailboxEnabled)));
 element("retry").addEventListener("click", () => run(refresh));
+if (!linkPage) installMeshMap(request);
 window.addEventListener("pageshow", event => {
   if (event.persisted) window.location.reload();
 });
