@@ -140,6 +140,10 @@ pub async fn revoke(state: &Path, rule: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn check_sender(directory: &Path) -> io::Result<()> {
+    load_capability(&StateDirectory::open(directory)?).map(|_| ())
+}
+
 pub async fn send(directory: &Path, input: &[u8]) -> io::Result<()> {
     if input.len() > MAX_BODY {
         return Err(invalid("webhook event exceeds the size limit"));

@@ -297,6 +297,10 @@ The sender encrypts the event and the rule credential to the enrolled device's p
 
 Pair into a fresh private directory to rotate the upload credential. Use `howl webhook relay revoke "$HOWL_STATE" build-failed` to remove the route and discard its queued deliveries.
 
+### Receive Linear, Sentry, and Datadog webhooks
+
+Run `howl webhook relay ingress` on the HTTPS ingress host. It verifies each provider's credential and forwards the issue or alert reference through a paired encrypted sender. The launch device uses its read-only source credentials to fetch the report and start the recipe. The [provider webhook deployment example](../deploy/provider-webhooks/README.md) includes configuration files, a scoped Tailscale Funnel route, and delivery checks.
+
 ### Share a thread with an agent
 
 On the receiving agent, set `"shared_thread": "codex"` on each participating conversation entry. Give the entries the same channel, repository and revision. A member can post `@codex What needs review?` to that channel, or send `/thread codex What needs review?` directly to the agent. A peer agent can use `send_peer` with `thread` set to `codex`. An ordinary direct message continues its private conversation.

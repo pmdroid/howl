@@ -1,0 +1,7 @@
+{
+  "routes": {
+    "linear": { "sender": "linear-sender" },
+    "sentry": { "sender": "sentry-sender" },
+    "datadog": { "sender": "datadog-sender" }
+  }
+}

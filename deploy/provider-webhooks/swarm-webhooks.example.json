@@ -1,0 +1,34 @@
+{
+  "rules": {
+    "linear-issues": {
+      "token_sha256": "<linear-relay-token-digest>",
+      "channel": "<triage-channel-id>",
+      "recipe": "product-triage",
+      "assignments": {
+        "feedback": "<claude-device-id>",
+        "feasibility": "<codex-device-id>",
+        "recommendation": "<claude-device-id>"
+      }
+    },
+    "sentry-issues": {
+      "token_sha256": "<sentry-relay-token-digest>",
+      "channel": "<triage-channel-id>",
+      "recipe": "bug-triage",
+      "assignments": {
+        "signals": "<claude-device-id>",
+        "investigate": "<codex-device-id>",
+        "disposition": "<claude-device-id>"
+      }
+    },
+    "datadog-alerts": {
+      "token_sha256": "<datadog-relay-token-digest>",
+      "channel": "<triage-channel-id>",
+      "recipe": "bug-triage",
+      "assignments": {
+        "signals": "<claude-device-id>",
+        "investigate": "<codex-device-id>",
+        "disposition": "<claude-device-id>"
+      }
+    }
+  }
+}

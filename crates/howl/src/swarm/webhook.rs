@@ -24,6 +24,7 @@ use crate::{identity::StateDirectory, interaction::LocalInteraction, remote_mcp,
 
 use super::{Start, launch, prepare_webhook, sources::SourceError};
 
+pub mod ingress;
 pub mod relay;
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8471";
