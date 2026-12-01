@@ -585,6 +585,7 @@ fn chat_overview(
     }
     let names = peer_names::load(state);
     let directory = StateDirectory::open(state)?;
+    let control_origin = crate::control_client::ControlClient::stored_origin(&directory);
     let home_channel = directory.read_bounded("hosted-network", 32).ok();
     let delivery = node::open_delivery(state, &directory, &identity.certificate())?;
     let mut invite_source: Option<(usize, bool, Value)> = None;
@@ -651,7 +652,7 @@ fn chat_overview(
         })
         .collect::<io::Result<Vec<_>>>()?;
     Ok(
-        json!({"device": encoded, "enrolled": true, "channels": channels, "invite_source": invite_source.map(|(_, _, source)| source)}),
+        json!({"device": encoded, "enrolled": true, "channels": channels, "invite_source": invite_source.map(|(_, _, source)| source), "control_origin": control_origin}),
     )
 }
 
