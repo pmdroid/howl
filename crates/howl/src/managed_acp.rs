@@ -116,6 +116,7 @@ pub struct Harness {
     prefer_v2: bool,
     editable: bool,
     work_tools: Option<Arc<WorkTools>>,
+    catalog_servers: Vec<McpServer>,
 }
 
 impl Harness {
@@ -150,6 +151,7 @@ impl Harness {
             prefer_v2: false,
             editable: false,
             work_tools: None,
+            catalog_servers: Vec::new(),
         }
     }
 
@@ -207,6 +209,14 @@ impl Harness {
         self.provider = Some((provider, model.to_owned()));
         self.chatgpt = None;
         self
+    }
+
+    pub(crate) fn with_catalog_servers(mut self, servers: Vec<McpServer>) -> Result<Self> {
+        if !servers.is_empty() && self.host.is_none() {
+            return Err(Error::Unsupported("catalog MCP for guest agents"));
+        }
+        self.catalog_servers = servers;
+        Ok(self)
     }
 
     pub fn with_chatgpt_plan(mut self, model: &str, auth: ChatGptPlanAuth) -> Self {
@@ -396,10 +406,11 @@ impl ManagedSession {
         cwd: PathBuf,
         pipes: (ChildStdout, ChildStdin),
         controls: LocalControls,
+        servers: Vec<McpServer>,
     ) -> Result<Self> {
         let workspace = HostWorkspace {
             cwd,
-            server: None,
+            servers,
             editable: false,
             work: false,
             local: Some(controls),
@@ -562,9 +573,11 @@ impl ManagedSession {
         let editable = harness.editable;
         let host = harness.host;
         let work_tools = harness.work_tools;
+        let catalog_servers = harness.catalog_servers;
         let harness = Harness {
             host: None,
             work_tools: None,
+            catalog_servers: Vec::new(),
             ..harness
         };
         let root = root.to_owned();
@@ -616,7 +629,8 @@ impl ManagedSession {
 
         let host = if let Some(host) = host {
             let work_tools = work_tools.clone().map(|tools| (tools, journal.subscribe()));
-            match start_host_agent(&mut process, host, editable, work_tools).await {
+            match start_host_agent(&mut process, host, editable, work_tools, catalog_servers).await
+            {
                 Ok(host) => Some(host),
                 Err(error) => {
                     journal.update(|state| state.phase = Phase::Interrupted)?;
@@ -834,7 +848,7 @@ struct HostWorkspace {
     editable: bool,
     work: bool,
     cwd: PathBuf,
-    server: Option<McpServer>,
+    servers: Vec<McpServer>,
     local: Option<LocalControls>,
 }
 
@@ -843,6 +857,7 @@ async fn start_host_agent(
     host: HostAgent,
     editable: bool,
     work_tools: Option<(Arc<WorkTools>, watch::Receiver<SessionState>)>,
+    mut catalog_servers: Vec<McpServer>,
 ) -> Result<HostSession> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -869,11 +884,12 @@ async fn start_host_agent(
         None => repository.mcp_server(host.node())?,
     };
     let process = host.start(http.as_ref(), editable, work)?;
+    catalog_servers.insert(0, server);
     let workspace = HostWorkspace {
         editable,
         work,
         cwd: process.cwd.clone(),
-        server: Some(server),
+        servers: catalog_servers,
         local: None,
     };
     Ok(HostSession {
@@ -1236,8 +1252,7 @@ async fn initialize_v1(
             .as_ref()
             .and_then(|workspace| workspace.local.clone());
         let request = match workspace {
-            Some(workspace) => NewSessionRequest::new(workspace.cwd)
-                .mcp_servers(workspace.server.into_iter().collect()),
+            Some(workspace) => NewSessionRequest::new(workspace.cwd).mcp_servers(workspace.servers),
             None => NewSessionRequest::new(WORKSPACE),
         };
         let opened = call(connection.send_request(request)).await?;

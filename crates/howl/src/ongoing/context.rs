@@ -127,6 +127,7 @@ pub(super) async fn build<F: Fn() -> io::Result<Harness>>(
     conversation: &Conversation,
     thread: OngoingThread,
     input: &OngoingInput,
+    skills: &str,
 ) -> io::Result<String> {
     let directory = StateDirectory::open(&context.state)?;
     let store = node::open_delivery(&context.state, &directory, &context.identity.certificate())?;
@@ -138,7 +139,18 @@ pub(super) async fn build<F: Fn() -> io::Result<Harness>>(
         .context_policy
         .or_else(|| input.shared.map(|_| Policy::default()));
     let budget = policy.map(Policy::budget).transpose()?;
-    let base = format_prompt(conversation, input, "", &[], pulls.as_deref(), &[]);
+    let with_skills = |mut prompt: String| {
+        prompt.push_str(skills);
+        prompt
+    };
+    let base = with_skills(format_prompt(
+        conversation,
+        input,
+        "",
+        &[],
+        pulls.as_deref(),
+        &[],
+    ));
     let mut recent_channel = if thread.origin.is_none()
         && conversation.channel_replies.is_some()
         && matches!(
@@ -163,27 +175,27 @@ pub(super) async fn build<F: Fn() -> io::Result<Harness>>(
         let current = tokens::count(&base);
         let with_context = budget.min(current + budget / 4);
         while !recent_channel.is_empty()
-            && tokens::count(&format_prompt(
+            && tokens::count(&with_skills(format_prompt(
                 conversation,
                 input,
                 "",
                 &[],
                 pulls.as_deref(),
                 &recent_channel,
-            )) > with_context
+            ))) > with_context
         {
             recent_channel.remove(0);
         }
     }
     let render = |summary: &str, history: &[OngoingExchange]| {
-        format_prompt(
+        with_skills(format_prompt(
             conversation,
             input,
             summary,
             history,
             pulls.as_deref(),
             &recent_channel,
-        )
+        ))
     };
     let Some(budget) = budget else {
         let mut history = store
@@ -322,22 +334,16 @@ async fn summarize<F: Fn() -> io::Result<Harness>>(
         };
         let snapshot = Snapshot::from_repository(&conversation.repository, &conversation.revision)
             .map_err(io::Error::other)?;
-        let mut session = Some(
-            ManagedSession::start(
-                &context.state.join("ongoing-acp"),
-                &context.observer,
-                snapshot,
-                (context.harness)()?,
-            )
-            .await
-            .map_err(io::Error::other)?,
-        );
-        let result = session
-            .as_ref()
-            .unwrap()
-            .prompt_text(request, TURN_LIMIT)
-            .await;
-        close(&mut session).await;
+        let session = ManagedSession::start(
+            &context.state.join("ongoing-acp"),
+            &context.observer,
+            snapshot,
+            (context.harness)()?,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        let result = session.prompt_text(request, TURN_LIMIT).await;
+        close_managed(session).await;
         summary = result?;
         if summary.trim().is_empty() || tokens::count(&summary) > target {
             return Err(invalid(

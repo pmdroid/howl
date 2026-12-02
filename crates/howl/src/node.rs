@@ -662,6 +662,7 @@ fn queue(
                     }
                 } else if crate::attachments::chunk(text).is_none()
                     && !crate::attachments::is_notice(text)
+                    && !text.starts_with(crate::agent_catalog::PREFIX)
                     && let Some(device) = delivery
                         .responder_for_post(*channel, roster.epoch(), text)
                         .map_err(io::Error::other)?
@@ -1668,6 +1669,160 @@ mod integration_tests {
     use howl_envelope::{AgentRole, Intent};
 
     use super::*;
+
+    #[test]
+    fn shared_agent_catalog_only_applies_to_approved_matching_sessions() {
+        use crate::agent_catalog::{PREFIX, approve, resolve, show};
+        use serde_json::{Value, json};
+
+        let root = tempfile::tempdir().unwrap();
+        let publisher = root.path().join("publisher");
+        let host = root.path().join("host");
+        let publisher_identity = LocalIdentity::load_or_create(&publisher).unwrap();
+        let host_identity = LocalIdentity::load_or_create(&host).unwrap();
+        let publisher_certificate = publisher_identity.certificate();
+        let host_certificate = host_identity.certificate();
+        let publisher_id = *publisher_certificate.device_id();
+        let host_id = *host_certificate.device_id();
+        PeerTrust::open(&publisher)
+            .unwrap()
+            .pin(&host_certificate, &host_certificate.fingerprint())
+            .unwrap();
+        PeerTrust::open(&host)
+            .unwrap()
+            .pin(&publisher_certificate, &publisher_certificate.fingerprint())
+            .unwrap();
+        let channel = Channel::create(&publisher, &publisher_identity, &[host_id]).unwrap();
+        let channel_id = *channel.id();
+        Channel::join(&host, &host_identity, channel.manifest()).unwrap();
+        let mut sender = run_delivery(&publisher).unwrap();
+        let mut receiver = run_delivery(&host).unwrap();
+        let mut deliver = |contents: Value, audience: Option<Id>| {
+            let content = format!("{PREFIX}{contents}");
+            queue_frame(
+                &publisher,
+                &publisher_identity,
+                &mut sender,
+                Destination {
+                    channel: channel_id,
+                    audience: audience.into(),
+                    route: None,
+                    integration: None,
+                },
+                Body::Chat(&content),
+                0,
+                None,
+            )
+            .unwrap();
+            let now = unix_time().unwrap();
+            for frame in sender.claim_due(Some(channel_id), now, 10).unwrap() {
+                let metadata = howl_envelope::inspect_unverified(&frame.frame).unwrap();
+                accept_envelope(
+                    &host,
+                    &host_identity,
+                    &mut receiver,
+                    &frame.frame,
+                    metadata,
+                    EnvelopeSource::Peer(&publisher_certificate),
+                )
+                .unwrap();
+            }
+        };
+        let local_binding = br#"{"kind":"http","url":"http://127.0.0.1:1234/mcp"}"#;
+        let confined = json!({"entries":[
+            {"name":"incident-tools","kind":"mcp","agents":[hex::encode(host_id)],"channels":[hex::encode(channel_id)]},
+            {"name":"review-checklist","kind":"skill","channels":[hex::encode(channel_id)]}
+        ]});
+        deliver(confined, None);
+        let published = show(&host, channel_id, publisher_id).unwrap();
+        let digest = |index: usize| {
+            crate::task_threads::id(published["entries"][index]["digest"].as_str().unwrap())
+                .unwrap()
+        };
+        assert!(
+            resolve(&host, host_id, channel_id)
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+        approve(
+            &host,
+            channel_id,
+            publisher_id,
+            "incident-tools",
+            digest(0),
+            local_binding,
+        )
+        .unwrap();
+        let skill = root.path().join("SKILL.md");
+        std::fs::write(&skill, "Check for one queued job after a retry.").unwrap();
+        approve(
+            &host,
+            channel_id,
+            publisher_id,
+            "review-checklist",
+            digest(1),
+            &serde_json::to_vec(&json!({"kind":"skill","file":skill})).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            resolve(&host, host_id, channel_id)
+                .unwrap()
+                .skills
+                .contains("one queued job")
+        );
+        assert!(resolve(&host, host_id, [77; 32]).unwrap().skills.is_empty());
+        assert_eq!(
+            resolve(&host, host_id, channel_id).unwrap().servers.len(),
+            1
+        );
+        assert!(
+            resolve(&host, host_id, [77; 32])
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+        assert!(
+            resolve(&host, [77; 32], channel_id)
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+        let broad = json!({"entries":[{"name":"incident-tools","kind":"mcp"}]});
+        deliver(broad.clone(), Some(host_id));
+        assert_eq!(
+            resolve(&host, host_id, channel_id).unwrap().servers.len(),
+            1
+        );
+        deliver(broad, None);
+        assert!(
+            approve(
+                &host,
+                channel_id,
+                publisher_id,
+                "incident-tools",
+                digest(0),
+                local_binding
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(&host, host_id, channel_id)
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+        assert_eq!(
+            show(&host, channel_id, host_id).unwrap()["entries"],
+            json!([])
+        );
+        assert!(
+            receiver
+                .channel_events(channel_id, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn a_channel_turn_replies_in_the_channel_without_using_direct_history() {

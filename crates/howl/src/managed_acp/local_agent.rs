@@ -11,6 +11,7 @@ use tokio::{
 };
 
 use super::{Approval, LocalControls, ManagedSession, Models};
+use agent_client_protocol::v1::schema::McpServer;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Driver {
@@ -81,6 +82,7 @@ impl LocalAgentSession {
         executable: PathBuf,
         folder: PathBuf,
         model: Option<String>,
+        servers: Vec<McpServer>,
     ) -> io::Result<Self> {
         let (selected, models) = watch::channel(None);
         let (permissions, approvals) = mpsc::channel(1);
@@ -128,6 +130,7 @@ impl LocalAgentSession {
                     permissions,
                     preferred_model: model,
                 },
+                servers,
             ),
         )
         .await

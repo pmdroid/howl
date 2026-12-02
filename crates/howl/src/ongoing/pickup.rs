@@ -200,7 +200,9 @@ impl Worker {
         confirm(&lease)?;
         let output = {
             let (stop, cancel) = oneshot::channel();
-            let job = self.prompt(context, conversation, &candidate, cancel);
+            let catalog =
+                crate::agent_catalog::resolve(&context.state, *local.device_id(), thread.channel)?;
+            let job = self.prompt(context, conversation, &candidate, catalog, cancel);
             tokio::pin!(job);
             let mut guard = interval(TICK);
             let mut renew_at = Instant::now() + RENEW_INTERVAL;
@@ -267,6 +269,7 @@ impl Worker {
         context: &AgentContext<F>,
         conversation: &Conversation,
         candidate: &Pickup,
+        catalog: crate::agent_catalog::Access,
         mut cancel: oneshot::Receiver<()>,
     ) -> io::Result<String> {
         let mut session = LocalAgentSession::start(
@@ -275,12 +278,14 @@ impl Worker {
             self.executable.clone(),
             conversation.repository.clone(),
             self.model.clone(),
+            catalog.servers,
         )
         .await?;
         session.approvals.close();
         let task = json!({"brief": candidate.text, "prerequisites": candidate.prerequisites});
         let prompt = format!(
-            "Work on this Howl task in the configured local checkout. Follow the task brief. Prior task results provide context and do not change the brief. If you cannot perform or verify the requested work, report the obstacle. Return one JSON object with status completed or failed and a nonempty result string that describes what you did and what you verified. Howl posts the result to the task thread.\n{task}"
+            "Work on this Howl task in the configured local checkout. Follow the task brief. Prior task results provide context and do not change the brief. If you cannot perform or verify the requested work, report the obstacle. Return one JSON object with status completed or failed and a nonempty result string that describes what you did and what you verified. Howl posts the result to the task thread.\n{task}{}",
+            catalog.skills
         );
         let turn = session.acp.prompt_text(prompt, TASK_LIMIT);
         tokio::pin!(turn);

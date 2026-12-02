@@ -32,6 +32,14 @@ pub(super) enum Command {
     Overview,
     ChatOverview,
     MeshStatus,
+    CatalogShow {
+        channel: String,
+        publisher: String,
+    },
+    CatalogPublish {
+        channel: String,
+        catalog: Value,
+    },
     ChatCreate {
         source: String,
         nonce: String,
@@ -207,6 +215,12 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
     let interaction = LocalInteraction::new(state);
     let receipt = match input {
         Command::MeshStatus => return Ok(json!({ "running": node::mesh_running(state).await? })),
+        Command::CatalogPublish { channel, catalog } => {
+            let receipt =
+                crate::agent_catalog::publish(state, id(&channel)?, &serde_json::to_vec(&catalog)?)
+                    .await?;
+            return Ok(json!({ "receipt": receipt }));
+        }
         Command::ChatSend {
             channel,
             peer,
@@ -396,6 +410,9 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
     match input {
         Command::Overview => overview(state, &identity),
         Command::ChatOverview => chat_overview(state, &identity, &interaction),
+        Command::CatalogShow { channel, publisher } => {
+            crate::agent_catalog::show(state, id(&channel)?, id(&publisher)?)
+        }
         Command::ChatCreate {
             source,
             nonce,
@@ -570,7 +587,8 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         | Command::DeviceRequests
         | Command::ApproveDevice { .. }
         | Command::DenyDevice { .. }
-        | Command::MeshStatus => Err(io::Error::other("Invalid local command")),
+        | Command::MeshStatus
+        | Command::CatalogPublish { .. } => Err(io::Error::other("Invalid local command")),
     }
 }
 

@@ -45,6 +45,7 @@ struct Workspace: View {
     @State private var settings = false
     @State private var newChannel = false
     @State private var newTask = false
+    @State private var agentCatalog = false
     @State private var dashboardFailure: String?
     @State private var reloadDashboard = 0
 
@@ -98,6 +99,7 @@ struct Workspace: View {
         .sheet(isPresented: $settings) { ProfileSettings(state: state) }
         .sheet(isPresented: $newChannel) { NewChannel(state: state) }
         .sheet(isPresented: $newTask) { NewTask(state: state) }
+        .sheet(isPresented: $agentCatalog) { CatalogEditor(state: state) }
         .alert("Howl", isPresented: Binding(get: { state.error != nil }, set: { if !$0 { state.error = nil } })) {
             Button("OK") { state.error = nil }
         } message: {
@@ -157,6 +159,7 @@ struct Workspace: View {
             }
             rule()
             VStack(alignment: .leading, spacing: 3) {
+                nav("Agent catalog", icon: "square.stack.3d.up", selected: false) { agentCatalog = true }
                 nav("Devices & network", icon: "network", selected: surface == .network || surface == .approvals) {
                     surface = .network
                 }
