@@ -277,6 +277,10 @@ pub async fn enroll(
 }
 
 impl ControlClient {
+    pub(crate) fn stored_origin(state: &StateDirectory) -> Option<String> {
+        load(state).ok().flatten().map(|stored| stored.origin)
+    }
+
     pub(crate) fn has_credentials(state: &Path) -> io::Result<bool> {
         state.join(CREDENTIALS).try_exists()
     }

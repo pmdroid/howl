@@ -31,6 +31,7 @@ use crate::{
 pub(super) enum Command {
     Overview,
     ChatOverview,
+    MeshStatus,
     ChatCreate {
         source: String,
         nonce: String,
@@ -205,6 +206,7 @@ async fn execute(web: Arc<Web>, input: Command) -> io::Result<Value> {
     let state = &web.directory;
     let interaction = LocalInteraction::new(state);
     let receipt = match input {
+        Command::MeshStatus => return Ok(json!({ "running": node::mesh_running(state).await? })),
         Command::ChatSend {
             channel,
             peer,
@@ -567,7 +569,8 @@ fn execute_local(state: &Path, input: Command) -> io::Result<Value> {
         | Command::ManageTask { .. }
         | Command::DeviceRequests
         | Command::ApproveDevice { .. }
-        | Command::DenyDevice { .. } => Err(io::Error::other("Invalid local command")),
+        | Command::DenyDevice { .. }
+        | Command::MeshStatus => Err(io::Error::other("Invalid local command")),
     }
 }
 
@@ -585,6 +588,7 @@ fn chat_overview(
     }
     let names = peer_names::load(state);
     let directory = StateDirectory::open(state)?;
+    let control_origin = crate::control_client::ControlClient::stored_origin(&directory);
     let home_channel = directory.read_bounded("hosted-network", 32).ok();
     let delivery = node::open_delivery(state, &directory, &identity.certificate())?;
     let mut invite_source: Option<(usize, bool, Value)> = None;
@@ -651,7 +655,7 @@ fn chat_overview(
         })
         .collect::<io::Result<Vec<_>>>()?;
     Ok(
-        json!({"device": encoded, "enrolled": true, "channels": channels, "invite_source": invite_source.map(|(_, _, source)| source)}),
+        json!({"device": encoded, "enrolled": true, "channels": channels, "invite_source": invite_source.map(|(_, _, source)| source), "control_origin": control_origin}),
     )
 }
 

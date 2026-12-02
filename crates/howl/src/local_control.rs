@@ -84,6 +84,9 @@ pub async fn request(state: &Path, bytes: &[u8]) -> io::Result<String> {
         link.shutdown().await?;
         let mut reply = String::new();
         link.take(1024).read_to_string(&mut reply).await?;
+        if reply.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         if !reply.ends_with('\n') || reply.len() == 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

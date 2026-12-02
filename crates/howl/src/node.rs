@@ -131,6 +131,9 @@ async fn run_node(
                     break Some(link);
                 }
                 let queued = request.and_then(|bytes| {
+                    if bytes == b"P" {
+                        return Ok("running".into());
+                    }
                     if !accepts_wakes && bytes.first() == Some(&b'G') {
                         return Err(forbidden("client-only device cannot grant inbound wake"));
                     }
@@ -452,6 +455,31 @@ pub async fn stop(state: &Path) -> io::Result<()> {
     StateDirectory::open(state)?;
     local_control::request(state, b"X").await?;
     Ok(())
+}
+
+pub(crate) async fn mesh_running(state: &Path) -> io::Result<bool> {
+    match local_control::request(state, b"P").await {
+        Ok(_) => Ok(true),
+        Err(error)
+            if error.kind() == io::ErrorKind::Other
+                && error.to_string() == "invalid mesh channel" =>
+        {
+            Ok(true)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn read(state: &Path, id: Id) -> io::Result<()> {
