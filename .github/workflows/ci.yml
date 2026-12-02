@@ -36,6 +36,12 @@ jobs:
           node-version: '24'
       - name: Test ChatGPT authorization and repository tool transport
         run: node --test tools/chatgpt-auth/chatgpt-auth.test.mjs crates/howl/tests/fixtures/host-agent/repository-http.test.cjs
+      - name: Build Astro documentation
+        if: runner.os == 'Linux'
+        working-directory: apps/docs
+        env:
+          ASTRO_TELEMETRY_DISABLED: '1'
+        run: npm ci && npm run build
       - name: Verify the embedded Howl web build
         if: runner.os == 'Linux'
         working-directory: crates/howl/web
