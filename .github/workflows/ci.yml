@@ -63,5 +63,10 @@ jobs:
       - name: Verify the Rust control plane on Postgres
         if: runner.os == 'Linux'
         run: bash deploy/control-plane/test-postgres.sh
+      - name: Build the native Mac app
+        if: runner.os == 'macOS'
+        run: |
+          bash deploy/macos/build-app.sh
+          codesign --verify --deep --strict target/Howl.app
       - name: Documentation tests
         run: cargo test --workspace --doc --all-features --locked

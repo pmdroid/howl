@@ -19,7 +19,8 @@ final class WorkspaceState {
     var connecting = false
     var signingIn = false
     var sending = false
-    var meshStarted = false
+    var meshConnected = false
+    var startingMesh = false
     private var web: HowlProcess?
     private var login: HowlProcess?
     private var mesh: HowlProcess?
@@ -94,6 +95,7 @@ final class WorkspaceState {
             try await refreshOverview()
             UserDefaults.standard.set(folder, forKey: "profile")
             UserDefaults.standard.set(origin, forKey: "controlOrigin")
+            if overview?.enrolled == true { await startMesh() }
         } catch {
             guard generation == attempt else { return }
             web?.stop()
@@ -114,7 +116,8 @@ final class WorkspaceState {
         api = nil
         overview = nil
         select(nil)
-        meshStarted = false
+        meshConnected = false
+        startingMesh = false
         signingIn = false
         sending = false
     }
@@ -156,21 +159,41 @@ final class WorkspaceState {
     }
 
     func startMesh() async {
-        guard mesh?.running != true else { return }
+        guard let api, overview?.enrolled == true, !startingMesh else { return }
         let attempt = generation
+        startingMesh = true
+        defer { if attempt == generation { startingMesh = false } }
         do {
-            let child = try HowlProcess(
-                executable: executable(), arguments: ["mesh", "run", profile, "127.0.0.1:0"], capturesLink: false
-            )
-            mesh = child
-            try await Task.sleep(for: .milliseconds(450))
-            guard attempt == generation else { return }
-            meshStarted = child.running
-            if !child.running {
-                error = "The mesh could not start here. If this profile already has a mesh, keep using it."
+            let status: MeshStatus = try await api.call("mesh_status")
+            guard attempt == generation, !Task.isCancelled else { return }
+            if status.running {
+                meshConnected = true
+                connectionNotice = nil
+                return
             }
+            meshConnected = false
+            if mesh?.running != true {
+                mesh = try HowlProcess(
+                    executable: executable(),
+                    arguments: ["mesh", "run", "--client-only", profile, "-"],
+                    capturesLink: false
+                )
+            }
+            for _ in 0..<24 {
+                try await Task.sleep(for: .milliseconds(200))
+                guard attempt == generation else { return }
+                let check: MeshStatus = try await api.call("mesh_status")
+                guard attempt == generation, !Task.isCancelled else { return }
+                if check.running {
+                    meshConnected = true
+                    connectionNotice = nil
+                    return
+                }
+                if mesh?.running != true { break }
+            }
+            connectionNotice = "Couldn’t connect this device to the mesh. Try again in Workspace settings."
         } catch {
-            if attempt == generation { self.error = error.localizedDescription }
+            if attempt == generation, !Task.isCancelled { connectionNotice = error.localizedDescription }
         }
     }
 
