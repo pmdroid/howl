@@ -41,6 +41,10 @@ async fn read(owner: &Owner, server: &Server, device: &str) -> Response {
         .unwrap()
 }
 
+async fn mesh(owner: &Owner, server: &Server) -> Value {
+    success(read(owner, server, "mesh").await).await
+}
+
 async fn rename(
     owner: &Owner,
     server: &Server,
@@ -89,6 +93,7 @@ async fn named_device_details_stay_with_the_owner() {
         "Guest Mac"
     );
     let initial = success(read(&owner, &server, &device).await).await;
+    assert_eq!(mesh(&owner, &server).await, json!([]));
     assert_eq!(initial["state"], "pending");
     assert_eq!(initial["name"], "Guest Mac");
     assert_eq!(initial["network_id"], owner.view(&server).await["network"]);
@@ -315,6 +320,31 @@ async fn named_device_details_stay_with_the_owner() {
             {"device":other_id,"name":"Peer Mac","kind":"relay"}
         ])
     );
+    let topology = mesh(&owner, &server).await;
+    assert_eq!(topology.as_array().unwrap().len(), 2);
+    let reporting = topology
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == device)
+        .unwrap();
+    assert_eq!(reporting["online"], true);
+    assert_eq!(
+        reporting["connections"],
+        json!([
+            {"device":other_id,"kind":"direct"}, {"device":other_id,"kind":"relay"}
+        ])
+    );
+    assert_eq!(mesh(&foreign, &server).await, json!([]));
+    assert_eq!(
+        Client::new()
+            .get(format!("{}/api/devices/mesh", server.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     let home = "https://home.example.test/";
     let relay = "https://peer.example.test/";
     let status = "/v2/discovery/status";
@@ -364,4 +394,14 @@ async fn named_device_details_stay_with_the_owner() {
     assert!(offline.get("last_seen_at").is_some());
     assert_eq!(offline["connections"], json!([]));
     assert!(offline.get("home_relay").is_none());
+    let topology = mesh(&owner, &server).await;
+    let reporting = topology
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == device)
+        .unwrap();
+    assert_eq!(reporting["online"], false);
+    assert_eq!(reporting["last_seen_at"], offline["last_seen_at"]);
+    assert_eq!(reporting["connections"], json!([]));
 }

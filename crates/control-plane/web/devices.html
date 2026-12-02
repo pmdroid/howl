@@ -40,6 +40,15 @@
     </section>
     <div id="dashboard" hidden>
       <dl id="network"><dt>Network ID</dt><dd><code></code></dd></dl>
+      <details id="mesh-map" hidden>
+        <summary>Mesh map</summary>
+        <p id="mesh-map-status" role="status"></p>
+        <div id="mesh-map-content" hidden>
+          <p class="mesh-legend"><span>Direct</span><span>Relay</span><span>Lines show recent peer reports</span></p>
+          <div class="mesh-diagram"><svg id="mesh-map-diagram" aria-label="Mesh topology" role="group"></svg></div>
+          <ul id="mesh-map-devices" aria-label="Devices and reported connections"></ul>
+        </div>
+      </details>
       <p id="transfer" hidden></p>
       <div class="dashboard-sections">
         <div class="device-listing">

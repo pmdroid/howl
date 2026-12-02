@@ -186,6 +186,8 @@ pub async fn migrate(pool: &Pool) -> Result<()> {
         .await?;
     tx.batch_execute(include_str!("../migrations/017_webhook_relay.sql"))
         .await?;
+    tx.batch_execute(include_str!("../migrations/018_native_login.sql"))
+        .await?;
     tx.commit().await?;
     Ok(())
 }

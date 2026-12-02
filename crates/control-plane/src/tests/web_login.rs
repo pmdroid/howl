@@ -237,6 +237,8 @@ async fn browser_login_binds_callback_and_revokes_owner_session() {
         crate::web_login::owner(&control, &headers).await.unwrap(),
         id
     );
+    native_login_uses_a_separate_owner_session(&http, &server, &session, &dashboard["network"])
+        .await;
     assert_eq!(
         http.post(&logout)
             .header(header::COOKIE, &session)
@@ -251,4 +253,148 @@ async fn browser_login_binds_callback_and_revokes_owner_session() {
         crate::web_login::owner(&control, &headers).await,
         Err(crate::Error::Unauthorized)
     ));
+}
+
+async fn native_login_uses_a_separate_owner_session(
+    http: &Client,
+    server: &Server,
+    browser_cookie: &str,
+    network: &Value,
+) {
+    let secret = [76; 32];
+    let start = http
+        .get(format!(
+            "{}/login/native?challenge={}",
+            server.url,
+            hex::encode(proof::hash(&secret))
+        ))
+        .send()
+        .await
+        .unwrap();
+    let auth = Url::parse(start.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let auth_state = auth
+        .query_pairs()
+        .find(|(name, _)| name == "state")
+        .unwrap()
+        .1;
+    let callback = http
+        .get(format!(
+            "{}/login/github/callback?code=code-from-github&state={auth_state}",
+            server.url
+        ))
+        .header(
+            header::COOKIE,
+            format!(
+                "{}; {browser_cookie}",
+                cookie_pair(&start, "__Host-howl-login")
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+    let returned = Url::parse(callback.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert_eq!(returned.scheme(), "howl-workspace");
+    assert_eq!(returned.host_str(), Some("signin"));
+    assert_eq!(
+        callback
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .count(),
+        1
+    );
+    let code = returned
+        .query_pairs()
+        .find(|(name, _)| name == "code")
+        .unwrap()
+        .1;
+    let exchange = |verifier| {
+        http.post(format!("{}/api/native/session", server.url))
+            .json(&json!({"code":code,"verifier":hex::encode(verifier)}))
+    };
+    assert_eq!(
+        exchange([39; 32]).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let native = success(exchange(secret).send().await.unwrap()).await;
+    let token = string(&native, "token");
+    assert_eq!(native["github_login"], "fixture-renameable");
+    assert_eq!(
+        exchange(secret).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let dashboard = || http.get(format!("{}/api/devices", server.url));
+    assert_eq!(
+        success(dashboard().bearer_auth(token).send().await.unwrap()).await["network"],
+        *network
+    );
+    assert_eq!(
+        dashboard()
+            .header(header::COOKIE, format!("__Host-howl-owner={token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        dashboard()
+            .bearer_auth(browser_cookie.split_once('=').unwrap().1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let change = || {
+        http.post(format!("{}/api/mailbox/settings", server.url))
+            .bearer_auth(token)
+            .json(&json!({"enabled":true}))
+    };
+    assert_eq!(
+        change().send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        success(
+            change()
+                .header(header::ORIGIN, ORIGIN)
+                .send()
+                .await
+                .unwrap()
+        )
+        .await,
+        json!({"enabled":true})
+    );
+    assert_eq!(
+        http.post(format!("{}/logout", server.url))
+            .bearer_auth(token)
+            .header(header::ORIGIN, ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        dashboard()
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        success(
+            dashboard()
+                .header(header::COOKIE, browser_cookie)
+                .send()
+                .await
+                .unwrap()
+        )
+        .await["network"],
+        *network
+    );
 }
