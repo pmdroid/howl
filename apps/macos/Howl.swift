@@ -29,7 +29,7 @@ enum Theme {
 }
 
 enum Surface: Hashable {
-    case chat, network, approvals, web
+    case chat, network, approvals
 }
 
 enum Pane: Hashable {
@@ -46,8 +46,8 @@ struct Workspace: View {
     @State private var newChannel = false
     @State private var newTask = false
     @State private var agentCatalog = false
-    @State private var dashboardFailure: String?
-    @State private var reloadDashboard = 0
+    @State private var dashboardClient: DashboardClient?
+    @State private var searching = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -91,7 +91,8 @@ struct Workspace: View {
             }
         }
         .onChange(of: state.destination) { _, _ in pane = nil }
-        .onChange(of: surface) { _, _ in dashboardFailure = nil; reloadDashboard = 0 }
+        .onChange(of: state.profile) { _, _ in dashboardClient = nil }
+        .onChange(of: state.controlOrigin) { _, _ in dashboardClient = nil }
         .onDisappear { state.disconnect() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             state.disconnect()
@@ -100,6 +101,9 @@ struct Workspace: View {
         .sheet(isPresented: $newChannel) { NewChannel(state: state) }
         .sheet(isPresented: $newTask) { NewTask(state: state) }
         .sheet(isPresented: $agentCatalog) { CatalogEditor(state: state) }
+        .sheet(isPresented: $searching) {
+            if let api = state.api, let channel = state.channel { ChannelSearch(api: api, channel: channel) }
+        }
         .alert("Howl", isPresented: Binding(get: { state.error != nil }, set: { if !$0 { state.error = nil } })) {
             Button("OK") { state.error = nil }
         } message: {
@@ -206,12 +210,11 @@ struct Workspace: View {
                     }
                     Spacer()
                     if destination.peer == nil {
+                        Button("Search channel", systemImage: "magnifyingglass") { searching = true }
+                            .labelStyle(.iconOnly).buttonStyle(HowlButton()).help("Search channel")
                         Button("Tasks", systemImage: "checklist") { pane = pane == .tasks ? nil : .tasks }
                             .buttonStyle(HowlButton())
                     }
-                    Button("Open web workspace", systemImage: "rectangle.on.rectangle") { surface = .web }
-                        .labelStyle(.iconOnly).buttonStyle(HowlButton())
-                        .help("Open the full web workspace")
                 }
                 .padding(.horizontal, 21).frame(height: 64)
                 rule()
@@ -309,38 +312,26 @@ struct Workspace: View {
     private var management: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text(surface == .web ? "Web workspace" : "Devices & network").font(.headline)
+                Text("Devices & network").font(.headline)
                 Spacer()
-                if surface != .web {
-                    Button("Network") { surface = .network }.buttonStyle(HowlButton(primary: surface == .network))
-                    if state.api != nil {
-                        Button("Local approvals") { surface = .approvals }.buttonStyle(HowlButton(primary: surface == .approvals))
-                    }
+                if state.api != nil {
+                    Picker("Device management", selection: $surface) {
+                        Text("Network").tag(Surface.network)
+                        Text("Local approvals").tag(Surface.approvals)
+                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
-                Button("Reload", systemImage: "arrow.clockwise") { reloadDashboard += 1 }
-                    .labelStyle(.iconOnly).buttonStyle(HowlButton())
                 Button("Back to chat", systemImage: "bubble.left") { surface = .chat }
                     .buttonStyle(HowlButton())
             }
             .padding(.horizontal, 17).frame(height: 64)
             rule()
-            let url = surface == .network
-                ? state.controlOrigin?.appendingPathComponent("devices")
-                : state.api?.browserURL(approvals: surface == .approvals)
-            if let url {
-                if let dashboardFailure {
-                    Text(dashboardFailure).font(.callout).foregroundStyle(Theme.warning).padding(10)
-                }
-                EmbeddedHowl(url: url, allowGitHub: surface == .network, reload: reloadDashboard) { problem in
-                    dashboardFailure = problem
-                }
-                .id(url)
+            if surface == .approvals, let api = state.api {
+                LocalApprovals(api: api)
+                    .id(api.origin)
             } else {
-                VStack(spacing: 12) {
-                    Text("Choose your control plane").font(.title2.bold())
-                    Button("Workspace settings") { settings = true }.buttonStyle(HowlButton(primary: true))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                NetworkManagement(state: state, client: $dashboardClient) { settings = true }
+                    .id(state.profile)
+                    .id(state.controlOrigin)
             }
         }
     }
